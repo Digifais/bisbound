@@ -276,7 +276,7 @@
     join: null,          // { gid, code, name } from an invite link
     dlink: null,         // { code, name, exp, busy } from the Discord bot's "Link to BiSbound" button
     gfilter: 'all',
-    lootView: null,      // a raid event's Loot tab: 'pick' (reserve items), 'all' (all reserves), 'needs'; null = by the state
+    lootView: null,      // a raid event's Soft reserve tab: 'pick' (reserve items), 'all' (all reserves), 'needs'; null = by the state
     srScope: null,       // the reserve picker: 'up', 'cls', 'all'; null = your upgrades if any, else what your class can use
     srSlot: '',          // the reserve picker's slot ('' = every slot, else the loot table's slot number)
     srq: '',             // the reserve picker's search
@@ -2647,7 +2647,7 @@
   // A sign-up's character as the guild sees it (its card), and how ready it is for the spec it brings: BiS %, and from
   // the player's Raid Prep tab the enchants the guide lists and the raid night checklist (null: not shared yet)
   const cardFor = x => G.cards.find(c => c.uid === x.uid && c.charId === x.charId) || null;
-  // Soft reserves, on a raid event's Loot tab: everyone in the raid or on the bench reserves up to srOf(e) of the raid's drops
+  // Soft reserves, on a raid event's Soft reserve tab: everyone in the raid or on the bench reserves up to srOf(e) of the raid's drops
   // (loot.js) until sign-ups close. Hard reserves (e.hr) are the officers' and can't be reserved. Rolling stays in the game.
   // An event from before soft reserves has no sr: 2 for a raid (firestore.rules counts the same).
   const SR_IN = ['yes', 'late', 'bench'];
@@ -2714,7 +2714,7 @@
     return t + (cl ? ` · ${cl}` : '');
   }
   const dropType = d => (d.pieces ? `Tier token · ${T_NAME[d.t] || ''} · ${simClassNames(d.pieces.flatMap(p => p.c || []))}` : lootType(d.l));
-  // the boss a raid drop is listed under on the Loot tab: as the gear lists place it, else the loot table's boss
+  // the boss a raid drop is listed under on the Soft reserve tab: as the gear lists place it, else the loot table's boss
   const NPC_BY_NAME = new Map();
   function lootBoss(id, key) {
     const s = ITEM_SRC.get(id) || (TOKENS.has(id) ? ITEM_SRC.get(TOKENS.get(id).pieces[0].id) : null);
@@ -2918,7 +2918,7 @@
     const st = myState(e), num = mine && lu.order.get(uid()), myG = myGroup(e);
     const comp = compOf(e), groupsTab = canGroup(e) && (G.officer || comp.pub);
     const tabs = [['signups', 'Sign-ups']].concat(groupsTab ? [['groups', `Groups${G.officer && !comp.pub ? ' <small>draft</small>' : ''}`]] : [],
-      e.signup && raidOf(e) ? [['loot', 'Loot']] : [], e.signup && canGroup(e) ? [['ready', 'Readiness']] : []);
+      e.signup && raidOf(e) ? [['loot', 'Soft reserve']] : [], e.signup && canGroup(e) ? [['ready', 'Readiness']] : []);
     const view = tabs.some(([k]) => k === UI.evView) ? UI.evView : 'signups';
     const youNote = !mine ? '' : st.k === 'bench' && SU_IN.includes(mine.status) && mine.pick !== 'bench' ? ' · the raid is full: you move up when someone drops out'
       : mine.pick === 'bench' ? ' · benched by an officer' : mine.pick === 'confirmed' ? ' · confirmed by an officer' : '';
@@ -2961,7 +2961,7 @@
   }
 
   // Loot for this raid: per boss, which of the players signed up need each drop (BiS upgrades, and wishlist items)
-  // Everything the Loot tab's reserves need: the reserves that count (by drop), yours, and the character you bring
+  // Everything the Soft reserve tab's reserves need: the reserves that count (by drop), yours, and the character you bring
   function srCtx(e, lu) {
     const srs = reservesIn(e, lu), srBy = new Map();
     for (const r of srs) for (const id of r.items) { if (!srBy.has(id)) srBy.set(id, []); srBy.get(id).push(r); }
@@ -2984,7 +2984,7 @@
     const views = [['pick', x.open ? 'Reserve items' : 'Loot table'], ['all', `All reserves <small>${x.srs.length}</small>`], ['needs', 'Who needs what']];
     const v = views.some(([k]) => k === UI.lootView) ? UI.lootView : x.open ? 'pick' : 'all';
     return `${renderMyReserves(e, x)}
-      <div class="srseg" role="tablist" aria-label="Loot">${views.map(([k, l]) => `<button type="button" role="tab" class="${v === k ? 'on' : ''}" aria-selected="${v === k}" data-act="lootview" data-v="${k}">${l}</button>`).join('')}</div>
+      <div class="srseg" role="tablist" aria-label="Soft reserve">${views.map(([k, l]) => `<button type="button" role="tab" class="${v === k ? 'on' : ''}" aria-selected="${v === k}" data-act="lootview" data-v="${k}">${l}</button>`).join('')}</div>
       ${v === 'pick' ? renderSrPicker(e, x) : v === 'all' ? renderAllReserves(e, lu, x) : renderNeedList(e, lu, x)}`;
   }
 
@@ -3360,7 +3360,7 @@
         <label>Healer spots<input type="number" name="healers" min="0" max="20" value="${Number(v.healers) || 0}"></label>
         <label>Soft reserves<select name="sr">${[0, 1, 2, 3].map(n => `<option value="${n}" ${srOf(v) === n ? 'selected' : ''}>${n ? `${n} per player` : 'Off'}</option>`).join('')}</select></label>
         <span></span>
-        <p class="full fineprint">0 means no limit. When the tank or healer spots or the group are full, later sign-ups wait on the bench and move up when someone drops out. Officers can still confirm anyone. Soft reserves: in a raid with a loot table (${esc(LOOT.raids.map(r => r.name).join(', '))}), everyone in the raid or on the bench reserves this many drops on the Loot tab, until sign-ups close.</p>
+        <p class="full fineprint">0 means no limit. When the tank or healer spots or the group are full, later sign-ups wait on the bench and move up when someone drops out. Officers can still confirm anyone. Soft reserves: in a raid with a loot table (${esc(LOOT.raids.map(r => r.name).join(', '))}), everyone in the raid or on the bench reserves this many drops on the Soft reserve tab, until sign-ups close.</p>
         <div class="full"><button class="btn" type="submit">${e ? 'Save' : 'Add to calendar'}</button><button class="btn dark" type="button" data-act="evcancel">Cancel</button></div>
       </form>
     </section>`;
