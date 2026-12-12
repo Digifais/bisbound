@@ -2929,16 +2929,59 @@
     if (none) none.hidden = any;
   }
 
+  // Gargul, the in-game loot addon, imports soft reserves as softres.it's "Gargul Export": JSON, zlib-compressed, then
+  // base64 (Gargul's SoftRes:importGargulData). BiSbound gives the same. The zlib stream holds the JSON in stored
+  // (uncompressed) blocks: every zlib reader takes those, Gargul's LibDeflate too, and it needs no library here.
+  function zlibStored(bytes) {
+    const out = [0x78, 0x01]; // deflate, 32K window; 0x7801 is a multiple of 31, as zlib's header check wants
+    let a = 1, b = 0; // Adler-32
+    for (const c of bytes) { a = (a + c) % 65521; b = (b + a) % 65521; }
+    for (let i = 0; i < bytes.length || i === 0; i += 65535) {
+      const n = Math.min(65535, bytes.length - i);
+      out.push(i + 65535 >= bytes.length ? 1 : 0, n & 255, n >> 8, ~n & 255, (~n >> 8) & 255); // last block?, LEN, NLEN
+      for (let j = 0; j < n; j++) out.push(bytes[i + j]);
+    }
+    out.push((b >> 8) & 255, b & 255, (a >> 8) & 255, a & 255);
+    return out;
+  }
+  // The event's reserves for Gargul: each player's character, class and reserved drops (a token's id for a tier piece,
+  // the item Gargul sees drop), and the hard reserves. The link Gargul posts in the raid chat (/gl sr, Post link) opens
+  // the event here.
+  function gargulExport(e, x) {
+    const data = {
+      metadata: {
+        id: `bisbound-${e.id}`, url: `${location.origin}/#guild/calendar/${encodeURIComponent(e.id)}`, hidden: false, discordUrl: '',
+        createdAt: Math.floor((e.at || Date.now()) / 1000), updatedAt: Math.floor(Date.now() / 1000), raidStartsAt: Math.floor(e.start / 1000),
+      },
+      softreserves: x.srs.map(r => ({ name: r.char, class: r.cls, note: '', plusOnes: 0, items: r.items.map(id => ({ id })) })),
+      hardreserves: [...x.hard].map(id => ({ id, for: '', note: '' })),
+    };
+    let bin = '';
+    for (const c of zlibStored(new TextEncoder().encode(JSON.stringify(data)))) bin += String.fromCharCode(c);
+    return btoa(bin);
+  }
+  function renderGargul(e, x) {
+    const closes = closesAt(e);
+    return `<div class="srgargul">
+      <div class="srgargul-h"><b>Gargul</b><button type="button" class="btn sm" data-act="gargul" data-for="gargul-${esc(e.id)}">Copy for Gargul</button></div>
+      <p class="fineprint">Load these reserves into the Gargul addon: copy them, then in the game type <code>/gl sr</code>, paste them in the box (Ctrl+V) and click Import.
+        ${x.open ? `<b>Reserves can still change until ${esc(fmtDay(closes))} ${esc(fmtTime(closes))}</b>, when sign-ups close: copy them after that, or import again.` : 'Sign-ups are closed, so these are final.'}
+        Gargul matches players by character name.</p>
+      <textarea id="gargul-${esc(e.id)}" class="gargulbox" rows="2" readonly aria-label="Soft reserves for Gargul">${esc(gargulExport(e, x))}</textarea>
+    </div>`;
+  }
+
   // Every reserve: by boss and drop (who rolls for what when it drops), and by player
   function renderAllReserves(e, lu, x) {
     const ins = [...lu.raid, ...lu.bench.map(b => b.x)];
-    if (!x.srs.length) return `<p class="empty-note">Nobody reserved anything yet.${x.open ? ' Reserves show up here as players pick them.' : ''}</p>`;
+    if (!x.srs.length) return `<p class="empty-note">Nobody reserved anything yet.${x.open ? ' Reserves show up here as players pick them.' : ''}</p>${x.hard.size ? renderGargul(e, x) : ''}`;
     const order = lootOf(e).map(d => d.b).filter((b, i, a) => a.indexOf(b) === i);
     const byBoss = new Map();
     for (const [id, rs] of x.srBy) { const b = bossOfDrop(id); if (!byBoss.has(b)) byBoss.set(b, []); byBoss.get(b).push([id, rs]); }
     const bosses = [...byBoss].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
     const without = ins.filter(s => !x.srs.some(r => r.uid === s.uid));
-    return `<h3 class="sub-h">By boss <small>${x.srBy.size} item${x.srBy.size === 1 ? '' : 's'} reserved</small></h3>
+    return `${renderGargul(e, x)}
+      <h3 class="sub-h">By boss <small>${x.srBy.size} item${x.srBy.size === 1 ? '' : 's'} reserved</small></h3>
       <div class="lootlist">${bosses.map(([b, list]) => `<div class="lboss"><div class="boss srbossname">${esc(b)}</div>${list
         .sort((p, q) => q[1].length - p[1].length || dropName(p[0]).localeCompare(dropName(q[0])))
         .map(([id, rs]) => { const it = dropIt(id); return `<div class="prow gneed">${slotIcon(it)}<div>${itemLink(it)}${x.hard.has(id) ? ' <span class="chip hr">Hard reserve</span>' : ''}<div class="whos srs">${rs.map(r => srChip(r, id)).join(' ')}</div></div><span class="count" title="${rs.length} roll for it">${rs.length > 1 ? rs.length : ''}</span></div>`; }).join('')}</div>`).join('')}</div>
@@ -3713,6 +3756,7 @@
     evclose() { UI.ev = null; UI.gsel = null; history.replaceState(null, '', tabHash()); render(); },
     evview(b) { UI.evView = b.dataset.v; UI.gsel = null; render(); },
     lootview(b) { UI.lootView = b.dataset.v; render(); },
+    gargul(b) { copyField(b.dataset.for, 'Copied for Gargul. In the game: <b>/gl sr</b>, paste it and click Import.'); },
     srscope(b) { UI.srScope = b.dataset.v; UI.srSlot = ''; render(); },
     srslot(b) { UI.srSlot = b.dataset.v; render(); },
     // a card in the reserve picker: reserve it, take it off, or (one reserve) swap
