@@ -43,8 +43,9 @@
  * Gear: GET /?region=eu&name=first-last, with the header Authorization: Bearer <Firebase ID token> of a player signed in
  * to BiSbound  →  { name, region, level, avatar, talents, items: [{ slot, id, name, quality, icon, enchants: [effect ids] }] }
  * level is the character's level from its profile; avatar is the address of its portrait (its head, as Blizzard renders
- * it); talents are its talent sets [{ active, trees: [{ name, points }] }] (dual spec: two sets). Each is null if
- * Blizzard has none.
+ * it); talents are its talent sets [{ active, trees: [{ name, points, talents: [{ id, spell, name, rank }] }] }] (dual
+ * spec: two sets): per tree the talents with points in them, as Blizzard names them (id: the talent's, spell: the spell
+ * of the rank it has). Each is null if Blizzard has none.
  * quality is 0 (poor) to 5 (legendary); icon is the icon as Blizzard names it: a file name (e.g. inv_helmet_29), or for WoW: Forever the icon's number
  * (e.g. 133152, served at https://render.worldofwarcraft.com/icons/56/133152.jpg); null if Blizzard has none;
  * enchants are the permanent ones only (no weapon oils or other temporary ones).
@@ -377,15 +378,25 @@ async function profileOf(data, region, slug, bearer) {
   return { level, avatar, talents: talentsOf(specs) };
 }
 
-// Talent sets, small: which set is active and the points in each tree. Names come as text, or per language.
+// Talent sets, small: which set is active, the points in each tree and the talents that have points. Names come as
+// text, or per language.
 function talentsOf(d) {
   if (!d || !Array.isArray(d.specialization_groups)) return null;
   const word = v => (typeof v === 'string' ? v : v && typeof v === 'object' ? (typeof v.name === 'string' ? v.name : word(v.name)) || v.en_US || v.en_GB || null : null);
+  const num = v => (Number.isInteger(v) && v > 0 ? v : null);
+  const talent = t => {
+    if (!t || typeof t !== 'object') return null;
+    const tip = t.spell_tooltip && t.spell_tooltip.spell, sp = tip || t.spell || null;
+    const rank = num(t.talent_rank) || num(t.rank);
+    const name = String(word(sp) || word(t.talent) || '').slice(0, 40);
+    return rank && (name || num(sp && sp.id)) ? { id: num(t.talent && t.talent.id) || num(t.id), spell: num(sp && sp.id), name, rank: Math.min(rank, 9) } : null;
+  };
   const groups = d.specialization_groups.slice(0, 2).map(g => ({
     active: !!(g && g.is_active),
     trees: ((g && g.specializations) || []).slice(0, 3).map(x => ({
       name: String(word(x.specialization_name) || word(x.specialization) || '').slice(0, 30),
       points: Number.isInteger(x.spent_points) ? x.spent_points : (x.talents || []).reduce((n, t) => n + (Number(t && t.talent_rank) || 1), 0),
+      talents: (Array.isArray(x.talents) ? x.talents : []).slice(0, 40).map(talent).filter(Boolean),
     })).filter(t => t.name),
   })).filter(g => g.trees.length);
   return groups.length ? groups : null;

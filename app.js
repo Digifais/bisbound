@@ -267,6 +267,10 @@
     calPick: null,       // the year the month picker shows while it's open; null = closed
     calYears: null,      // the first year of the picker's year grid while it shows years; null = it shows months
     ev: HASH_TAB === 'guild' && HASH_SUB === 'calendar' && /^[\w-]{1,100}$/.test(HASH_EV || '') ? HASH_EV : null, // calendar: the event that is open
+    who: HASH_TAB === 'guild' && HASH_SUB === 'roster' && /^[\w-]{1,160}$/.test(HASH_EV || '') ? HASH_EV : null, // roster: the character page that is open (its card id)
+    whoSet: null,        // that page's talent set shown (null: the active one)
+    whoFrom: null,       // where its page was opened from: { ev } from an event's sign-ups, to go back to it
+    whoAll: false,       // that page lists every upgrade it needs, not only the best per slot
     edit: null,          // calendar: the event form { id (null = new), date, n }
     slot: 'head',
     join: null,          // { gid, code, name } from an invite link
@@ -766,7 +770,7 @@
     </header>`;
   }
 
-  const tabHash = () => '#' + UI.tab + (UI.tab === 'guild' && (UI.gtab !== GTABS[0] || UI.ev) ? '/' + UI.gtab + (UI.gtab === 'calendar' && UI.ev ? '/' + UI.ev : '') : '');
+  const tabHash = () => '#' + UI.tab + (UI.tab === 'guild' && (UI.gtab !== GTABS[0] || UI.ev) ? '/' + UI.gtab + (UI.gtab === 'calendar' && UI.ev ? '/' + UI.ev : UI.gtab === 'roster' && UI.who ? '/' + UI.who : '') : '');
 
   function renderTabs(p) {
     const pendingN = G.approved && G.officer ? G.members.filter(m => m.status === 'pending').length : 0;
@@ -2151,7 +2155,7 @@
         ${SITE ? `<p class="lguild">For members of <b>${esc(SITE.name)}</b>${SITE.region ? ` (${esc(SITE.region.toUpperCase())})` : ''}</p>` : ''}
         ${BNET_SIGNIN(true)}
         ${msg}
-        <p class="fineprint">Use the Battle.net account you play WoW with${SITE ? ': Battle.net shows BiSbound which guild your characters are in' : ''}. Your characters are saved to it, so they follow you to every computer. Your guild sees your characters and wishlist, not your BattleTag. ${BNET_NOTE}</p>
+        <p class="fineprint">Use the Battle.net account you play WoW with${SITE ? ': Battle.net shows BiSbound which guild your characters are in' : ''}. Your characters are saved to it, so they follow you to every computer. Your guild sees your characters, their wishlist, gear and talents, not your BattleTag. ${BNET_NOTE}</p>
       </div>
       <h2 class="lgroup"><span>For you</span></h2>
       <div class="lpoints">
@@ -2301,6 +2305,176 @@
     </section>`;
   }
 
+  /* ---------- a guild character's page ---------- */
+  // Click a character in the roster (or a sign-up) for its page: the card its player shares with the guild (spec, BiS
+  // progress, what it still needs), and what Battle.net shows of it now (worn gear, portrait, level, talents). Battle.net's
+  // part is fetched when the page opens and kept in memory only, never saved.
+  const WHO = new Map(); // card id -> { busy, status, body, at }
+  const WHO_FRESH = 10 * 60e3;
+  const cardIdOf = card => `${card.uid}_${card.charId}`;
+  const whoCard = id => G.cards.find(c => cardIdOf(c) === id) || null;
+  const whoHref = card => `#guild/roster/${encodeURIComponent(cardIdOf(card))}`;
+  const whoLink = (card, inner, style = '') => `<a class="wholink" href="${whoHref(card)}" data-act="who" data-id="${esc(cardIdOf(card))}"${style ? ` style="${style}"` : ''}>${inner}</a>`;
+  const whoRegion = card => (card.uid === uid() && L.chars[card.charId] && L.chars[card.charId].region) || (SITE && SITE.region) || 'eu';
+  async function whoLoad(card, again = false) {
+    const id = cardIdOf(card), had = WHO.get(id);
+    if (had && (had.busy || (!again && (had.status !== 200 || Date.now() - had.at < WHO_FRESH)))) return;
+    if (!BNET_URL || !bnetNameOk(bnetName(card))) { WHO.set(id, { status: 0, at: Date.now() }); return; }
+    WHO.set(id, { busy: true, at: Date.now() });
+    let res = null, body = null;
+    try { res = await bnetFetch(bnetUrl(whoRegion(card), bnetName(card))); body = res.ok ? await res.json() : null; } catch { res = null; }
+    WHO.set(id, { status: res ? res.status : -1, body: body && typeof body === 'object' ? body : null, at: Date.now() });
+    if (UI.who === id && UI.tab === 'guild') render();
+  }
+  // the character as the guide sees it, to grade what it wears and list what it needs (null: a card we can't read)
+  const whoGuideChar = card => (RACES[card.race] && SPECS[`${card.cls}-${card.spec}`] ? { cls: card.cls, spec: card.spec, race: card.race, list: card.list || 'pre', custom: [] } : null);
+  function whoSlot(type, side, x, guide) {
+    const key = BNET_SLOT[type], s = SLOT_BY_KEY[key] || SLOT_BY_KEY.chest;
+    const label = (BNET_SLOTS.find(y => y[0] === type) || [])[1] || type;
+    const blank = ICON('inventoryslot_' + s.icon);
+    if (!x) return `<div class="dslot ${side} static"><span class="slot empty"><img src="${blank}" alt=""></span><span class="dtext"><span class="dlabel">${esc(label)}</span><span class="dname none">Nothing equipped</span></span></div>`;
+    const id = Number(x.id), meta = META.item[id] || {};
+    const gi = guide.find(it => Number(it.id) === id && it.slot === key) || guide.find(it => Number(it.id) === id);
+    const q = meta.q ?? (Number.isInteger(x.quality) ? x.quality : 1);
+    const name = meta.n || x.name || `Item #${id}`;
+    const img = meta.i ? ICON(meta.i) : x.icon && ICON_NAME.test(x.icon) ? syncIcon(x.icon) : blank;
+    const ench = (Array.isArray(x.enchants) ? x.enchants : []).map(Number).find(Boolean);
+    const mark = ench ? ` <i class="dench" title="Enchanted${enchName(ench) ? `: ${esc(enchName(ench))}` : ''}">✦</i>`
+      : ENCH_SLOTS.includes(type) ? ' <i class="dench miss" title="Not enchanted">✧</i>' : '';
+    const rk = gi && (RANKS[gi.r] || RANKS.Option);
+    const grade = !guide.length ? '' : rk ? ` <i class="dgrade ${rk.cls}">${esc(rk.label)}</i>` : ' <i class="dgrade off" title="Not on the guide\'s list for this spec">off list</i>';
+    return `<div class="dslot ${side} static">
+      <span class="slot q${q}"><img src="${img}" alt=""></span>
+      <span class="dtext"><span class="dlabel">${esc(label)}${mark}${grade}</span><span class="dname q${q}" data-wh-item="${id}">${esc(name)}</span></span>
+    </div>`;
+  }
+  function renderWhoGear(card, b, pc) {
+    const guide = pc ? guideItems(pc) : [];
+    const worn = new Map((Array.isArray(b.items) ? b.items : []).filter(x => x && BNET_SLOT[x.slot] && Number(x.id)).map(x => [x.slot, x]));
+    const slot = (t, side) => whoSlot(t, side, worn.get(t), guide);
+    const body = bodyOf({ avatar: b.avatar });
+    const r = { pct: clampInt(card.pct, 0, 100), pct2: clampInt(card.pct2, 0, 100), ench: pairOf(card.ench), cl: pairOf(card.cl) };
+    return `<div class="doll whodoll">
+      <div class="col left">${['HEAD', 'NECK', 'SHOULDER', 'BACK', 'CHEST', 'WRIST'].map(t => slot(t, 'left')).join('')}</div>
+      <div class="doll-center${body ? ' has-body' : ''}">
+        ${body ? `<img class="body" src="${esc(body)}" alt="">` : ''}
+        <div class="stat"><b>${r.pct}%</b><span>${esc(cardListName(card))} BiS</span></div>
+        ${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? `<div class="stat"><b>${r.pct2}%</b><span>Off spec BiS<br>${esc(specLabel(card.cls, card.spec2))}</span></div>` : ''}
+        <div class="stat"><b>${fracTxt(r.ench)}</b><span title="${card.enchBy === 'bnet' ? 'Enchanted back, chest, wrists, hands, feet and weapon' : 'Ticked on Raid Prep'}">Enchants</span></div>
+        <div class="stat"><b>${fracTxt(r.cl)}</b><span>Raid checklist</span></div>
+      </div>
+      <div class="col right">${['HANDS', 'WAIST', 'LEGS', 'FEET', 'FINGER_1', 'FINGER_2', 'TRINKET_1', 'TRINKET_2'].map(t => slot(t, 'right')).join('')}</div>
+      <div class="doll-bottom">${['MAIN_HAND', 'OFF_HAND', 'RANGED'].map(t => slot(t, '')).join('')}</div>
+    </div>`;
+  }
+  // The talents in the game's trees (WoWSims Forever's, in talents.js), with the ranks Battle.net reports. Battle.net names
+  // the trees as Classic did ("Shadow Magic"); a talent is found by its name, or by the spell of its first rank.
+  function renderWhoTalents(card, sets) {
+    sets = sets.filter(s => s && Array.isArray(s.trees) && s.trees.length);
+    if (!sets.length) return '';
+    const act = Math.max(0, sets.findIndex(s => s.active));
+    const i = sets[UI.whoSet] ? UI.whoSet : act, set = sets[i];
+    const pts = t => Math.max(0, Number(t && t.points) || 0);
+    const sum = s => s.trees.map(pts).join(' / ');
+    const trees = (typeof TALENT_TREES !== 'undefined' && TALENT_TREES[card.cls]) || null;
+    const norm = v => String(v || '').toLowerCase().replace(/[^a-z]/g, '');
+    const detail = set.trees.some(t => Array.isArray(t.talents) && t.talents.length);
+    const rank = new Map(), other = [];
+    if (trees && detail) {
+      const all = trees.flatMap((t, ti) => t[1].map(x => ({ ti, x })));
+      for (const t of set.trees) for (const y of t.talents || []) {
+        const n = norm(y.name), hit = all.find(a => (n && norm(a.x[0]) === n) || (y.spell && a.x[4] === y.spell));
+        if (hit) rank.set(`${hit.ti}:${hit.x[1]}:${hit.x[2]}`, { r: Math.min(Number(y.rank) || 0, hit.x[3]), spell: Number(y.spell) || 0 });
+        else if (y.name) other.push(y);
+      }
+    }
+    const tabs = sets.length > 1 ? `<div class="srseg" role="tablist" aria-label="Talent sets">${sets.map((s, n) => `<button type="button" role="tab" class="${n === i ? 'on' : ''}" aria-selected="${n === i}" data-act="whoset" data-i="${n}">${n === act ? 'Active' : 'Other'} set <small>${esc(sum(s))}</small></button>`).join('')}</div>` : '';
+    let body;
+    if (trees && ((detail && rank.size) || set.trees.every(t => !pts(t)))) {
+      body = `<div class="ttrees">${trees.map((t, ti) => {
+        const p = t[1].reduce((n, x) => n + ((rank.get(`${ti}:${x[1]}:${x[2]}`) || {}).r || 0), 0);
+        const rows = Math.max(...t[1].map(x => x[1])) + 1;
+        return `<div class="ttree"><div class="ttree-h"><b>${esc(t[0])}</b><span>${p}</span></div>
+          <div class="tgrid" style="grid-template-rows:repeat(${rows}, auto)">${t[1].map(x => {
+            const k = rank.get(`${ti}:${x[1]}:${x[2]}`), r = k ? k.r : 0;
+            return `<span class="tal${r ? ' on' : ''}${r && r >= x[3] ? ' max' : ''}" style="grid-row:${x[1] + 1};grid-column:${x[2] + 1}" data-wh-spell="${(k && k.spell) || x[4]}" aria-label="${esc(x[0])} ${r}/${x[3]}"><img src="${ICON(x[5] || 'inv_misc_questionmark', 'medium')}" alt="" loading="lazy"><b>${r}/${x[3]}</b></span>`;
+          }).join('')}</div></div>`;
+      }).join('')}</div>
+      ${other.length ? `<p class="fineprint">Also: ${other.map(y => `${esc(y.name)} ${Number(y.rank) || 0}`).join(', ')}.</p>` : ''}`;
+    } else {
+      const named = set.trees.flatMap(t => (t.talents || []).filter(y => y.name).map(y => `${esc(y.name)} ${Number(y.rank) || 0}`));
+      body = `<p class="tpoints">${set.trees.map(t => `<span><b>${esc(t.name)}</b> ${pts(t)}</span>`).join('')}</p>
+        <p class="fineprint">${named.length ? `Talents: ${named.join(', ')}.` : 'Battle.net only sent the points per tree.'}</p>`;
+    }
+    return `<section class="frame">
+      <div class="frame-title">Talents<small>${esc(sum(set))}${sets.length > 1 ? (i === act ? ' · the active set' : ' · the other set') : ''}</small></div>
+      ${tabs}${body}
+    </section>`;
+  }
+  // What it still needs: per slot the best items it doesn't have yet (two for rings and trinkets), or every upgrade.
+  function renderWhoNeeds(card, pc) {
+    const slotIdx = k => SLOTS.findIndex(s => s.key === k);
+    const wish = new Set((card.wish || []).map(Number).filter(Boolean));
+    const guideOf = spec => { const c = spec === card.spec ? pc : spec && whoGuideChar({ ...card, spec }); return c ? guideItems(c) : []; };
+    const itemOf = (id, guide, spec) => {
+      const gi = guide.find(it => Number(it.id) === id);
+      if (gi) return gi;
+      const m = META.item[id];
+      return m ? { id, name: m.n || `Item #${id}`, slot: m.s || '', src: srcFor(card, id, spec) || null } : null;
+    };
+    const items = (ids, spec) => { const g = guideOf(spec); return ids.map(id => itemOf(id, g, spec)).filter(Boolean); };
+    // the best of each slot: the highest graded of what's still needed (first on the guide's list), as many as the slot holds
+    const best = list => {
+      const by = new Map(), v = it => (it.r ? rankV(it) : 0);
+      for (const it of list) { if (!by.has(it.slot)) by.set(it.slot, []); by.get(it.slot).push(it); }
+      return [...by.entries()].flatMap(([k, l]) => l.sort((a, b) => v(b) - v(a) || (a.n ?? 999) - (b.n ?? 999)).slice(0, (SLOT_BY_KEY[k] || {}).cap || 1));
+    };
+    const rows = list => list.sort((a, b) => slotIdx(a.slot) - slotIdx(b.slot) || (b.r ? rankV(b) : 0) - (a.r ? rankV(a) : 0) || (a.n ?? 999) - (b.n ?? 999))
+      .map(it => `<div class="prow gneed">${slotIcon(it)}<div>${itemLink(it)}${wish.has(Number(it.id)) ? ' <span class="chip wishc" title="On their wishlist">★</span>' : ''}
+        <div class="isrc">${SLOT_BY_KEY[it.slot] ? `<span>${esc(SLOT_BY_KEY[it.slot].name)}</span>` : ''}${it.src ? sourceHTML(it) : ''}</div></div>${it.r ? rankBadge(it.r) : '<span></span>'}</div>`).join('');
+    const main = [...new Set((card.needs || []).map(Number).filter(Boolean))];
+    const off = card.spec2 ? [...new Set((card.needs2 || []).map(Number).filter(Boolean))].filter(id => !main.includes(id)) : [];
+    const rest = [...wish].filter(id => !main.includes(id) && !off.includes(id));
+    const all = !!UI.whoAll;
+    const mainIt = items(main, card.spec), offIt = items(off, card.spec2);
+    const shown = all ? mainIt : best(mainIt), offShown = all ? offIt : best(offIt);
+    const more = mainIt.length + offIt.length > shown.length + offShown.length || all;
+    const block = (title, list, none) => `<h3 class="sub-h">${title} <small>${list.length}</small></h3>${list.length ? `<div class="lootlist">${rows(list)}</div>` : `<p class="empty-note">${none}</p>`}`;
+    return `<section class="frame">
+      <div class="frame-title">What ${esc(card.name)} still needs<small>${esc(specLabel(card.cls, card.spec))} · ${esc(cardListName(card))} list</small></div>
+      ${more ? `<div class="srseg" role="tablist" aria-label="Needs"><button type="button" role="tab" class="${all ? '' : 'on'}" aria-selected="${!all}" data-act="whoall" data-v="">Best per slot</button><button type="button" role="tab" class="${all ? 'on' : ''}" aria-selected="${all}" data-act="whoall" data-v="1">Every upgrade <small>${mainIt.length + offIt.length}</small></button></div>` : ''}
+      ${block(all ? 'Upgrades on the list' : 'Best in slot, still missing', shown, 'Nothing: every slot is at its best on this list.')}
+      ${offShown.length ? block(`Off spec: ${esc(specLabel(card.cls, card.spec2))}`, offShown, '') : ''}
+      ${rest.length ? block('Also on the wishlist', items(rest, card.spec), '') : ''}
+    </section>`;
+  }
+  function renderWho() {
+    const card = whoCard(UI.who);
+    const from = UI.whoFrom && UI.whoFrom.ev && G.events.find(e => e.id === UI.whoFrom.ev);
+    const back = `<div class="row evtools"><button class="btn dark sm" data-act="whoclose">← ${from ? esc(from.title) : 'Roster'}</button></div>`;
+    if (!card) return `<section class="frame"><div class="frame-title">Character</div>${back}<p class="empty-note">This character isn't shared with the guild (anymore).</p></section>`;
+    const id = cardIdOf(card);
+    if (!WHO.has(id)) whoLoad(card);
+    const w = WHO.get(id) || {};
+    const b = w.status === 200 && w.body ? w.body : null;
+    const m = G.members.find(x => x.uid === card.uid);
+    const pc = whoGuideChar(card);
+    const lvl = b && Number.isInteger(b.level) ? b.level : null;
+    const name = esc(card.name);
+    const note = w.busy ? `<p class="muted whonote">Loading ${name}'s gear and talents from Battle.net…</p>`
+      : b ? `<p class="fineprint whonote">What ${name} wears in the game, from Battle.net${b.items && b.items.length ? '' : ' (nothing, it says)'}. The labels grade each item on the ${esc(specLabel(card.cls, card.spec))} guide's ${esc(cardListName(card).toLowerCase())} list.</p>`
+      : w.status === 404 ? `<p class="whonote">Battle.net doesn't show <b>${name}</b>: the name may be spelled differently in the game, or the profile isn't shared (<b>Community Sites and Apps</b> under <b>Privacy</b> in the Battle.net account settings).</p>`
+      : w.status === 0 ? `<p class="whonote muted">Battle.net can't be asked about this character, so there's no gear or talents to show.</p>`
+      : `<p class="whonote">Battle.net didn't answer just now. <button class="linkbtn" data-act="whoretry">Try again</button></p>`;
+    return `<section class="frame whopage">
+      <div class="frame-title"><span style="color:${classColor(card.cls)}">${name}</span><small>${lvl ? `Level ${lvl} ` : ''}${esc((RACES[card.race] || {}).name || '')} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc(specLabel(card.cls, card.spec))}${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? ` / ${esc(specLabel(card.cls, card.spec2))}` : ''}${m ? ` · ${esc(m.name)} ${statusChip(m.status)}` : ''}</small></div>
+      ${back}${note}
+      ${b ? renderWhoGear(card, b, pc) : ''}
+    </section>
+    ${b && Array.isArray(b.talents) ? renderWhoTalents(card, b.talents) : ''}
+    ${renderWhoNeeds(card, pc)}`;
+  }
+
   function renderRoster() {
     const byUid = new Map();
     for (const card of G.cards) { if (!byUid.has(card.uid)) byUid.set(card.uid, []); byUid.get(card.uid).push(card); }
@@ -2312,12 +2486,12 @@
         const cards = (byUid.get(m.uid) || []).sort((a, b) => a.name.localeCompare(b.name));
         return `<div class="member">
           <div class="mhead"><b>${esc(m.name)}</b> ${statusChip(m.status)}${m.uid === me ? ' <span class="chip">You</span>' : ''}${attChip(m.uid)}</div>
-          ${cards.length ? cards.map(card => `<div class="mchar"><img src="${ICON(specIcon(card.cls, card.spec), 'small')}" alt="">
+          ${cards.length ? cards.map(card => `<a class="mcard" href="${whoHref(card)}" data-act="who" data-id="${esc(cardIdOf(card))}" title="${esc(card.name)}'s gear, talents and needs"><div class="mchar"><img src="${ICON(specIcon(card.cls, card.spec), 'small')}" alt="">
             <span class="mname" style="color:${classColor(card.cls)}">${esc(card.name)}</span> <span class="muted">${esc(specLabel(card.cls, card.spec))} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc((RACES[card.race] || {}).name || '')}</span>
             <span class="xp mini" title="${esc(cardListName(card))} BiS"><span class="fill" style="width:${Number(card.pct) || 0}%"></span><span class="txt">${Number(card.pct) || 0}%</span></span></div>
             ${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? `<div class="mchar off"><img src="${ICON(specIcon(card.cls, card.spec2), 'small')}" alt="">
               <span class="muted">Off spec: ${esc(specLabel(card.cls, card.spec2))}</span>
-              <span class="xp mini" title="Off-spec BiS"><span class="fill" style="width:${Number(card.pct2) || 0}%"></span><span class="txt">${Number(card.pct2) || 0}%</span></span></div>` : ''}`).join('') : '<div class="mchar muted">No characters shared yet</div>'}
+              <span class="xp mini" title="Off-spec BiS"><span class="fill" style="width:${Number(card.pct2) || 0}%"></span><span class="txt">${Number(card.pct2) || 0}%</span></span></div>` : ''}</a>`).join('') : '<div class="mchar muted">No characters shared yet</div>'}
         </div>`;
       }).join('')}</div>
       ${G.me.via === 'invite' ? '<div class="row gleave"><button class="btn dark sm" data-act="gleave">Leave guild</button></div>' : ''}
@@ -2330,7 +2504,7 @@
     if (!cloud.user) {
       return `<section class="frame"><div class="frame-title">Guild<small>Share your wishlist, see who needs what</small></div>
         ${UI.join ? '<p class="invite-note">You opened a guild invite link.</p>' : ''}
-        <p>Sign in with Battle.net to see your guild. Your guild only sees your characters, their spec, progress and wishlist, not your BattleTag.</p>
+        <p>Sign in with Battle.net to see your guild. Your guild sees your characters, their spec, progress and wishlist, and the gear and talents Battle.net shows for them, not your BattleTag.</p>
         <div class="row">${BNET_SIGNIN()}</div>
         <p class="fineprint">${BNET_NOTE}</p></section>`;
     }
@@ -2381,7 +2555,7 @@
           ${sub('calendar', 'Calendar', unansweredEvents().length ? `<span class="badge" title="Events waiting for your answer">${unansweredEvents().length}</span>` : '')}${sub('needs', 'Who needs what')}${sub('roster', 'Roster')}${G.officer ? sub('manage', 'Manage', pending.length ? `<span class="badge" title="Join requests">${pending.length}</span>` : '') : ''}
         </nav>
       </section>
-      ${manage ? renderManage(pending) : UI.gtab === 'roster' ? renderRoster() : UI.gtab === 'needs' ? renderNeeds() : renderCalendar()}`;
+      ${manage ? renderManage(pending) : UI.gtab === 'roster' ? (UI.who ? renderWho() : renderRoster()) : UI.gtab === 'needs' ? renderNeeds() : renderCalendar()}`;
   }
   /* ---------- guild calendar ---------- */
   const mySignup = eid => G.signups.find(x => x.eid === eid && x.uid === uid()) || null;
@@ -2719,7 +2893,7 @@
     const rdy = x => { const r = x.status !== 'no' && readiness(x); return r ? `<span class="rdy" title="${esc(rdyTitle(r))}">${r.pct}%</span>` : ''; };
     const row = (x, tag = '', compact = false) => `<div class="surow${x.uid === uid() ? ' mine' : ''}">
         <span class="sunum">${lu.order.get(x.uid) || ''}</span>${icon(x)}
-        <b style="color:${classColor(x.cls)}"${compact && x.name !== x.char ? ` title="${esc(x.name)}"` : ''}>${esc(x.char)}</b>${x.name !== x.char && !compact ? ` <small class="muted">${esc(x.name)}</small>` : ''}${rdy(x)}
+        ${suName(x, compact && x.name !== x.char ? ` title="${esc(x.name)}"` : '')}${x.name !== x.char && !compact ? ` <small class="muted">${esc(x.name)}</small>` : ''}${rdy(x)}
         ${x.status === 'late' ? '<span class="chip">Late</span>' : ''}${x.pick === 'confirmed' ? '<span class="chip confirmed">Confirmed</span>' : ''}${x.pick === 'noshow' ? '<span class="chip noshow">No-show</span>' : ''}${tag}
         ${pickSel(x)}
         ${x.note ? `<small class="sunote">${esc(x.note)}</small>` : ''}
@@ -3038,13 +3212,18 @@
       : `<p class="empty-note">Nobody signed up needs or reserved anything from ${esc(inst.name)} yet. Drops show up here once they're on someone's BiS list or wishlist, or reserved.</p>`}`;
   }
 
+  // a sign-up's character name, a link to its page when its player shares it with the guild
+  function suName(x, attrs = '') {
+    const card = cardFor(x), b = `<b style="color:${classColor(x.cls)}"${attrs}>${esc(x.char)}</b>`;
+    return card ? `<a class="wholink" href="${whoHref(card)}" data-act="who" data-id="${esc(cardIdOf(card))}" data-from="${esc(x.eid || '')}">${b}</a>` : b;
+  }
   function renderReady(e, lu) {
     const att = attendance();
     const cell = (p, label) => `<span class="rdc${p && p[1] && p[0] >= p[1] ? ' ok' : ''}" title="${label}">${fracTxt(p)}</span>`;
     const row = (x, tag) => {
       const r = readiness(x), t = att.get(x.uid);
       return `<div class="rdrow${x.uid === uid() ? ' mine' : ''}">
-        <span class="rdwho"><img src="${ICON(specIcon(x.cls, x.spec), 'small')}" alt=""><b style="color:${classColor(x.cls)}" title="${esc(x.name)} · ${esc(specLabel(x.cls, x.spec))}">${esc(x.char)}</b>${tag ? `<small class="why">${tag}</small>` : ''}</span>
+        <span class="rdwho"><img src="${ICON(specIcon(x.cls, x.spec), 'small')}" alt="">${suName(x, ` title="${esc(x.name)} · ${esc(specLabel(x.cls, x.spec))}"`)}${tag ? `<small class="why">${tag}</small>` : ''}</span>
         ${r ? `<span class="xp mini" title="${esc(rdyTitle(r))}"><span class="fill" style="width:${r.pct}%"></span><span class="txt">${r.pct}%</span></span>` : '<span class="rdc">\u2014</span>'}
         ${cell(r && r.ench, !r ? 'Enchants' : r.ench && !r.ench[1] ? 'Enchants: Battle.net hasn&#39;t synced this gear, and the guide lists none' : `Enchants: ${enchHow(r)}`)}${cell(r && r.cl, r && r.cl && !r.cl[1] ? 'Raid checklist: empty' : 'Raid checklist')}
         <span class="rdc" title="${t && t.n ? esc(attTitle(t)) : 'No guild raids yet'}">${t && t.n ? `${t.raid + t.bench}/${t.n}` : '\u2014'}</span>
@@ -3517,6 +3696,7 @@
     },
     gsub(b) {
       UI.gtab = GTABS.includes(b.dataset.sub) ? b.dataset.sub : GTABS[0];
+      UI.who = null; UI.whoFrom = null;
       history.replaceState(null, '', tabHash());
       render();
     },
@@ -3754,6 +3934,21 @@
     },
     evopen(b) { UI.ev = b.dataset.id; UI.edit = null; UI.gsel = null; history.replaceState(null, '', tabHash()); render(); showCalSide(); },
     evclose() { UI.ev = null; UI.gsel = null; history.replaceState(null, '', tabHash()); render(); },
+    who(b) {
+      UI.whoFrom = b.dataset.from && UI.gtab === 'calendar' && UI.ev ? { ev: UI.ev } : null;
+      UI.who = b.dataset.id; UI.whoSet = null; UI.gtab = 'roster'; UI.tab = 'guild';
+      history.replaceState(null, '', tabHash()); render();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    whoclose() {
+      const from = UI.whoFrom;
+      UI.who = null; UI.whoFrom = null;
+      if (from && G.events.some(e => e.id === from.ev)) { UI.gtab = 'calendar'; UI.ev = from.ev; }
+      history.replaceState(null, '', tabHash()); render();
+    },
+    whoset(b) { UI.whoSet = Number(b.dataset.i) || 0; render(); },
+    whoall(b) { UI.whoAll = !!b.dataset.v; render(); },
+    whoretry() { const card = whoCard(UI.who); if (card) { whoLoad(card, true); render(); } },
     evview(b) { UI.evView = b.dataset.v; UI.gsel = null; render(); },
     lootview(b) { UI.lootView = b.dataset.v; render(); },
     gargul(b) { copyField(b.dataset.for, 'Copied for Gargul. In the game: <b>/gl sr</b>, paste it and click Import.'); },
@@ -3922,10 +4117,10 @@
   let whOn = null;
   const whHide = () => { if (whOn) { whOn = null; whProxy.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })); } };
   app.addEventListener('pointerover', e => {
-    const el = e.pointerType === 'mouse' && e.target.closest('[data-wh-item]');
+    const el = e.pointerType === 'mouse' && e.target.closest('[data-wh-item], [data-wh-spell]');
     if (!el || el === whOn || !window.WH || !WH.Tooltips || !WH.Tooltips.triggerTooltip) return;
     whHide();
-    whProxy.href = `${WOWHEAD}/item=${el.dataset.whItem}`;
+    whProxy.href = el.dataset.whItem ? `${WOWHEAD}/item=${el.dataset.whItem}` : `${WOWHEAD}/spell=${el.dataset.whSpell}`;
     whOn = el;
     const r = el.getBoundingClientRect(); // Wowhead puts the tooltip next to the link, so the link goes where the name is
     Object.assign(whProxy.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
