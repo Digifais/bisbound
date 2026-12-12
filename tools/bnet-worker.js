@@ -67,6 +67,14 @@
  * of the one every 15 minutes (a trigger once a day starts it each time). A refused request (an expired token, say)
  * shows as an error under the worker's past cron events, and so does a token that expires within 14 days.
  *
+ * Roster refresh: twice a day, after the guide check, the same GitHub workflow brings the guild roster's cards up to date
+ * from Battle.net (tools/roster-refresh.mjs). It signs in here with GitHub's own sign-in for that workflow (an OIDC token
+ * for the audience "bisbound-roster", only from guide-check.yml on main of Digifais/bisbound): POST /roster/token with the
+ * header Authorization: Bearer <GitHub's token>  →  { idToken, project }, a Firebase sign-in as "svc-roster" (claim
+ * roster: true), valid for an hour. firestore.rules lets that account read the guild's cards and, for a character whose
+ * player didn't turn it off, read the character and update its Battle.net data and card. It then asks for gear here
+ * like the site does. Needs nothing more than the Firebase settings above: no secret on GitHub.
+ *
  * Discord: the BiSbound bot posts the guild's events in a channel, with buttons to sign up (Coming, Late, Tentative,
  * Bench, Absent), and keeps each post up to date: the line-up by role, bench, tentative and absent, as on the site.
  * Players link their Discord account to BiSbound once (the first button they click asks for it); a sign-up from Discord
@@ -131,6 +139,15 @@ export default {
     // Discord: what players click (signed by Discord), and setting the bot up
     if (path === '/discord') return req.method === 'POST' ? interaction(req, env, ctx) : new Response(null, { status: 405 });
     if (path === '/discord/register') return req.method === 'GET' ? register(env) : new Response(null, { status: 405 });
+
+    // the roster refresh on GitHub (no page, so no Origin): its Firebase sign-in
+    if (path === '/roster/token') {
+      if (req.method !== 'POST') return reply(405, { error: 'method' });
+      try { const [st, out] = await rosterToken(env, req); return reply(st, out); } catch (e) {
+        console.log('roster token:', String((e && e.message) || e));
+        return reply(502, { error: 'firebase' });
+      }
+    }
 
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     // the site: link a Discord account, or say what changed
@@ -642,6 +659,38 @@ function loadSigner(env) {
     signer = { email: sa.client_email, project: sa.project_id || null, key };
   }
   return signer;
+}
+// The roster refresh's sign-in: GitHub's OIDC token for the workflow, checked against GitHub's public keys, gets a
+// Firebase sign-in as svc-roster. Only the guide check's workflow on main of this repository gets one.
+const GH_ISSUER = 'https://token.actions.githubusercontent.com';
+const ROSTER = { uid: 'svc-roster', aud: 'bisbound-roster', repo: 'Digifais/bisbound', workflow: 'Digifais/bisbound/.github/workflows/guide-check.yml@refs/heads/main' };
+let ghKeys = null; // { keys: Map kid → CryptoKey, until, at }
+async function githubKey(kid) {
+  const now = Date.now();
+  if (!ghKeys || now > ghKeys.until || (!ghKeys.keys.has(kid) && now - ghKeys.at > 60e3)) {
+    const res = await fetch(`${GH_ISSUER}/.well-known/jwks`);
+    if (res.ok) {
+      const keys = new Map();
+      for (const k of (await res.json()).keys || []) {
+        try { keys.set(k.kid, await crypto.subtle.importKey('jwk', { kty: k.kty, n: k.n, e: k.e, alg: 'RS256', ext: true }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify'])); } catch { /* not a signing key */ }
+      }
+      ghKeys = { keys, at: now, until: now + 3600e3 };
+    }
+  }
+  return (ghKeys && ghKeys.keys.get(kid)) || null;
+}
+async function rosterToken(env, req) {
+  const m = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(req.headers.get('Authorization') || '');
+  if (!m) return [401, { error: 'signin' }];
+  let head, body;
+  try { head = JSON.parse(new TextDecoder().decode(unb64(m[1]))); body = JSON.parse(new TextDecoder().decode(unb64(m[2]))); } catch { return [401, { error: 'signin' }]; }
+  const now = Date.now() / 1000;
+  if (head.alg !== 'RS256' || body.iss !== GH_ISSUER || body.aud !== ROSTER.aud || !(body.exp > now) || !(body.iat < now + 300)) return [401, { error: 'signin' }];
+  const key = await githubKey(head.kid);
+  if (!key || !(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, unb64(m[3]), enc(`${m[1]}.${m[2]}`)))) return [401, { error: 'signin' }];
+  if (body.repository !== ROSTER.repo || body.ref !== 'refs/heads/main' || body.workflow_ref !== ROSTER.workflow) return [403, { error: 'workflow' }];
+  if (!env.FIREBASE_SERVICE_ACCOUNT || !env.FIREBASE_WEB_API_KEY) return [404, { error: 'not-configured' }];
+  return [200, { idToken: await idTokenFor(env, ROSTER.uid, { roster: true }), project: loadSigner(env).project }];
 }
 async function customToken(env, uid, claims) {
   const key = await loadSigner(env).key;

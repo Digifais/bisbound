@@ -37,12 +37,23 @@ service cloud.firestore {
       allow write: if isWebmaster() && request.resource.data.keys().hasOnly(['gid']) && request.resource.data.gid is string;
     }
 
+    // The roster refresh twice a day (tools/roster-refresh.mjs, in .github/workflows/guide-check.yml) signs in as this
+    // account, through the Worker. For a character on the site's guild roster whose player didn't turn it off (the card's
+    // auto), it may read the character and replace its Battle.net data; and it may read the guild's cards and update one
+    // that is there. Nothing else in these rules lets it in.
+    function isRoster() { return signedIn() && request.auth.uid == 'svc-roster' && request.auth.token.get('roster', false) == true; }
+    function rosterCard(uid, charId) { return /databases/$(database)/documents/guilds/$(siteGuild())/chars/$(uid + '_' + charId); }
+    function rosterOn(uid, charId) {
+      return isRoster() && exists(rosterCard(uid, charId)) && get(rosterCard(uid, charId)).data.get('auto', true) != false;
+    }
+
     // Your own characters and settings: only you. You can always see and delete them; saving needs access to the site.
     match /users/{uid} {
       allow read, delete: if isOwner(uid);
       allow create, update: if isOwner(uid) && hasAccess();
       match /characters/{charId} {
         allow read, delete: if isOwner(uid);
+        allow read: if rosterOn(uid, charId);
         allow create, update: if isOwner(uid) && hasAccess()
           && request.resource.data.data is string
           && request.resource.data.data.size() < 500000
@@ -52,7 +63,8 @@ service cloud.firestore {
       // most: expireAt is at most 30 days ahead, and the Worker's daily clean-up deletes it then (see below).
       match /bnet/{charId} {
         allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid) && hasAccess()
+        allow delete: if rosterOn(uid, charId);
+        allow create, update: if (isOwner(uid) && hasAccess() || rosterOn(uid, charId))
           && request.resource.data.keys().hasOnly(['data', 'expireAt'])
           && request.resource.data.data is string
           && request.resource.data.data.size() < 20000
@@ -139,7 +151,14 @@ service cloud.firestore {
 
       // What each character needs, shared with the guild. Document id: {uid}_{characterId}.
       match /chars/{cid} {
-        allow read: if isMember();
+        allow read: if isMember() || (isRoster() && gid == siteGuild());
+        // the roster refresh: a card that is there and not turned off, for the same character
+        allow update: if isRoster() && gid == siteGuild()
+          && resource.data.get('auto', true) != false && request.resource.data.get('auto', true) == true
+          && request.resource.data.uid == resource.data.uid && request.resource.data.charId == resource.data.charId
+          && validName(request.resource.data.name, 40)
+          && request.resource.data.needs is list && request.resource.data.needs.size() <= 500
+          && request.resource.data.wish is list && request.resource.data.wish.size() <= 300;
         allow create, update: if isMember()
           && request.resource.data.uid == request.auth.uid
           && cid == request.auth.uid + '_' + request.resource.data.charId

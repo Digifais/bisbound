@@ -2,6 +2,7 @@
 # from softres.it and WoWSims) that the Sim tab ranks. When the gear lists or the loot changed,
 # open a pull request that says what changed and merge it straight away, which publishes the new lists (the pull request
 # stays as the record). When a guide couldn't be read, nothing changes and the run fails instead.
+# Then it brings the guild roster up to date from Battle.net, with the newest lists (the roster job below).
 # Needs, once: Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and approve pull requests".
 name: Check the Wowhead guides
 
@@ -108,3 +109,22 @@ jobs:
           done
           # and have the site rebuilt, in case a merge made with this workflow's token doesn't start that by itself
           gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" > /dev/null || echo "::warning::Couldn't start the site's rebuild: it happens with the next push."
+
+  # The guild roster, after the lists: every character whose player didn't turn it off (Settings → Guild roster) gets its
+  # gear from Battle.net ticked and its card worked out again (tools/roster-refresh.mjs). It signs in through the Worker
+  # with GitHub's own sign-in for this workflow (id-token), so it needs no secret. It runs even when the guide check failed.
+  roster:
+    needs: check
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main # with the lists the check may just have updated
+
+      - name: Bring the guild roster up to date
+        run: node tools/roster-refresh.mjs
