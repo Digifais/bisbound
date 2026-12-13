@@ -1680,7 +1680,7 @@
     persist(); queuePush(); render();
   }
   // Gear from Battle.net that came without the sync button (the refresh when you open the site, or the roster refresh
-  // twice a day: tools/roster-refresh.mjs) is ticked as the button does, once per fetch (tickAt). Says what it ticked.
+  // every hour: tools/roster-refresh.mjs) is ticked as the button does, once per fetch (tickAt). Says what it ticked.
   function autoTick(c) {
     if (!c || !c.worn || !(c.worn.at > (c.tickAt || 0))) return [];
     const r = CORE.tickWorn(c, c.worn.items);
@@ -3282,7 +3282,7 @@
         <button class="rule" data-act="autoroster" role="switch" aria-checked="${on}">
           <span class="check ${on ? 'on' : ''}">✓</span>
           <b>Keep them up to date while I'm away</b>
-          <small>Twice a day the site asks Battle.net what your characters wear, ticks it on your lists as the sync button does, and updates their BiS %, upgrades and enchants on the guild roster. Off: they only change when you use the site.</small>
+          <small>Every hour the site asks Battle.net what your characters wear, ticks it on your lists as the sync button does, and updates their BiS %, upgrades and enchants on the guild roster. Off: they only change when you use the site.</small>
         </button>
       </section>`;
   }
@@ -3665,7 +3665,7 @@
       L.prefs.auto = L.prefs.auto === false;
       commitPrefs();
       publishAll();
-      toast(L.prefs.auto ? 'Your cards on the guild roster are kept up to date twice a day.' : 'Your cards on the guild roster now only change when you use the site.');
+      toast(L.prefs.auto ? 'Your cards on the guild roster are kept up to date every hour.' : 'Your cards on the guild roster now only change when you use the site.');
     },
     rule(b) {
       const r = RULE_BY_KEY[b.dataset.key];

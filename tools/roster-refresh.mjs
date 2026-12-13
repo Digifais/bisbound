@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-/* The guild roster, kept up to date without its players: twice a day, after the guide check
-   (.github/workflows/guide-check.yml), every character on the roster whose player didn't turn it off (Settings → Guild
+/* The guild roster, kept up to date without its players: every hour (.github/workflows/roster.yml, which the Worker
+   starts at half past), every character on the roster whose player didn't turn it off (Settings → Guild
    roster) is brought up to date, as the site would do for them:
      1. Battle.net is asked what the character wears (through the Worker, tools/bnet-worker.js, like the site's sync);
      2. that gear is ticked on the character's lists, as the sync button does (core.js tickWorn), and saved as the
@@ -33,7 +33,7 @@ let auth = null; // { idToken, project, at }
 async function signIn() {
   if (process.env.ROSTER_ID_TOKEN) return { idToken: process.env.ROSTER_ID_TOKEN, project: process.env.ROSTER_PROJECT, at: Date.now() };
   const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL, req = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-  if (!url || !req) throw new Error('No GitHub sign-in: this runs in .github/workflows/guide-check.yml, whose roster job needs "permissions: id-token: write".');
+  if (!url || !req) throw new Error('No GitHub sign-in: this runs in .github/workflows/roster.yml, which needs "permissions: id-token: write".');
   const gh = await fetch(`${url}&audience=bisbound-roster`, { headers: { Authorization: `Bearer ${req}` } });
   if (!gh.ok) throw new Error(`GitHub's sign-in: ${gh.status} ${(await gh.text()).slice(0, 200)}`);
   const r = await fetch(new URL('roster/token', WORKER), { method: 'POST', headers: { Authorization: `Bearer ${(await gh.json()).value}` } });

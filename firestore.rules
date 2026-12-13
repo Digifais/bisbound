@@ -37,7 +37,7 @@ service cloud.firestore {
       allow write: if isWebmaster() && request.resource.data.keys().hasOnly(['gid']) && request.resource.data.gid is string;
     }
 
-    // The roster refresh twice a day (tools/roster-refresh.mjs, in .github/workflows/guide-check.yml) signs in as this
+    // The roster refresh every hour (tools/roster-refresh.mjs, in .github/workflows/roster.yml) signs in as this
     // account, through the Worker. For a character on the site's guild roster whose player didn't turn it off (the card's
     // auto), it may read the character and replace its Battle.net data; and it may read the guild's cards and update one
     // that is there. Nothing else in these rules lets it in.

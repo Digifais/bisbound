@@ -1,0 +1,27 @@
+# Every hour: the guild roster kept up to date from Battle.net without its players (tools/roster-refresh.mjs). Every
+# character whose player didn't turn it off (Settings → Guild roster) gets what it wears from Battle.net, ticked on its
+# lists, and its guild card worked out again with the newest lists.
+# Like the guide check, it has no schedule of its own: the Cloudflare Worker starts it at half past every hour
+# (tools/bnet-worker.js, "Roster refresh"), through workflow_dispatch. It signs in through the Worker with GitHub's own
+# sign-in for this workflow (id-token), so it needs no secret.
+name: Refresh the guild roster
+
+on:
+  workflow_dispatch: # by the Worker, and by hand: Actions → Refresh the guild roster → Run workflow
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: roster
+
+jobs:
+  roster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bring the guild roster up to date
+        run: node tools/roster-refresh.mjs

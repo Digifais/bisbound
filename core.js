@@ -1,4 +1,4 @@
-/* BiSbound: the BiS maths, shared by the site (app.js) and the roster refresh twice a day (tools/roster-refresh.mjs).
+/* BiSbound: the BiS maths, shared by the site (app.js) and the roster refresh every hour (tools/roster-refresh.mjs).
    It needs data.js, gear.js and meta.js before it, and nothing else: no page, no storage. A character goes in, its
    progress, upgrades and guild card come out, so the site and the refresh always count the same way. */
 'use strict';

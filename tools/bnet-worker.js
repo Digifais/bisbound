@@ -3,7 +3,8 @@
  * BiSbound is a static site, so it can't keep a secret. This worker holds the keys and does three things: sign players
  * in with Battle.net, read the gear a WoW: Forever character is wearing, and run the BiSbound bot on Discord (see
  * Discord below). Once a day it also deletes Battle.net data that is past its expiry (see Clean-up below), and twice a
- * day it starts the Wowhead guide check on GitHub (see Guide check below). Paste it into a Worker in the Cloudflare
+ * day it starts the Wowhead guide check on GitHub (see Guide check below), and every hour the roster refresh (see Roster
+ * refresh below). Paste it into a Worker in the Cloudflare
  * dashboard and set:
  *   BLIZZARD_CLIENT_ID        your client's ID from https://develop.battle.net/access/clients
  *   BLIZZARD_CLIENT_SECRET    that client's secret (add it as a Secret, not as plain text)
@@ -18,7 +19,7 @@
  *                             the guild master, rank 1 the officers). Higher ranks are members.
  *   DISCORD_APP_ID, DISCORD_PUBLIC_KEY   optional, for the Discord bot: the application's ID and public key (plain text)
  *   DISCORD_BOT_TOKEN         its bot's token (add it as a Secret)
- *   GITHUB_TOKEN              optional, for the guide check: a GitHub fine-grained token for the bisbound repository
+ *   GITHUB_TOKEN              optional, for the guide check and the roster refresh: a GitHub fine-grained token for the bisbound repository
  *                             only, with one permission, Actions: Read and write (add it as a Secret)
  * The Blizzard client needs this worker's /callback address as a redirect URL, e.g.
  * https://bis-tracker-bnet.digifais.workers.dev/callback
@@ -67,9 +68,11 @@
  * of the one every 15 minutes (a trigger once a day starts it each time). A refused request (an expired token, say)
  * shows as an error under the worker's past cron events, and so does a token that expires within 14 days.
  *
- * Roster refresh: twice a day, after the guide check, the same GitHub workflow brings the guild roster's cards up to date
- * from Battle.net (tools/roster-refresh.mjs). It signs in here with GitHub's own sign-in for that workflow (an OIDC token
- * for the audience "bisbound-roster", only from guide-check.yml on main of Digifais/bisbound): POST /roster/token with the
+ * Roster refresh: every hour, on the round at half past, the Cron Trigger also asks GitHub to run
+ * .github/workflows/roster.yml (with GITHUB_TOKEN, as the guide check; a trigger once a day starts it each time). It
+ * brings the guild roster's cards up to date from Battle.net (tools/roster-refresh.mjs). It signs in here with GitHub's
+ * own sign-in for that workflow (an OIDC token for the audience "bisbound-roster", only from roster.yml on main of
+ * Digifais/bisbound): POST /roster/token with the
  * header Authorization: Bearer <GitHub's token>  →  { idToken, project }, a Firebase sign-in as "svc-roster" (claim
  * roster: true), valid for an hour. firestore.rules lets that account read the guild's cards and, for a character whose
  * player didn't turn it off, read the character and update its Battle.net data and card. It then asks for gear here
@@ -233,20 +236,24 @@ export default {
   },
 
   // The Cron Trigger: once a day (a trigger at a set hour, or the 04:00 UTC run of one every 15 minutes) delete
-  // Battle.net data past its expiry; at 04:15 and 16:15 UTC start the guide check on GitHub; every 15 minutes the
-  // Discord bot's round. A failed run throws, so it shows as an error under the worker's past cron events (and in its logs).
+  // Battle.net data past its expiry; at 04:15 and 16:15 UTC start the guide check on GitHub, and at half past every hour
+  // the roster refresh; every 15 minutes the Discord bot's round. A failed run throws, so it shows as an error under the worker's past cron events (and in its logs).
   async scheduled(event, env) {
     const at = new Date(event.scheduledTime || Date.now());
     const daily = /^\d+$/.test(String(event.cron || '').trim().split(/\s+/)[1] || '');
     const errors = [];
     let github = 0; // requests used here, which the Discord round can't use
-    if (env.GITHUB_TOKEN && (daily || ([4, 16].includes(at.getUTCHours()) && at.getUTCMinutes() >= 15 && at.getUTCMinutes() < 30))) {
-      github = 1;
+    const quarter = Math.floor(at.getUTCMinutes() / 15); // the round: 0 on the hour, 2 at half past
+    const runs = [];
+    if (daily || ([4, 16].includes(at.getUTCHours()) && quarter === 1)) runs.push(['guide check', 'guide-check.yml']);
+    if (daily || quarter === 2) runs.push(['roster refresh', 'roster.yml']);
+    if (env.GITHUB_TOKEN) for (const [what, file] of runs) {
+      github++;
       try {
-        const r = await startGuideCheck(env);
-        console.log('guide check', JSON.stringify(r));
-        if (r.expires && r.expires - Date.now() < 14 * 864e5) errors.push(`guide check: the GitHub token expires ${new Date(r.expires).toISOString().slice(0, 10)}: make a new one`);
-      } catch (e) { errors.push(`guide check: ${String((e && e.message) || e)}`); }
+        const r = await startWorkflow(env, file);
+        console.log(what, JSON.stringify(r));
+        if (r.expires && r.expires - Date.now() < 14 * 864e5) errors.push(`${what}: the GitHub token expires ${new Date(r.expires).toISOString().slice(0, 10)}: make a new one`);
+      } catch (e) { errors.push(`${what}: ${String((e && e.message) || e)}`); }
     }
     if (daily || (at.getUTCHours() === 4 && at.getUTCMinutes() < 15)) {
       try {
@@ -266,10 +273,9 @@ export default {
   },
 };
 
-// Ask GitHub to run the guide check (the workflow_dispatch of .github/workflows/guide-check.yml) on main.
-const GUIDE_CHECK = 'https://api.github.com/repos/Digifais/bisbound/actions/workflows/guide-check.yml/dispatches';
-async function startGuideCheck(env) {
-  const r = await fetch(GUIDE_CHECK, {
+// Ask GitHub to run a workflow of the repository on main (its workflow_dispatch): guide-check.yml or roster.yml.
+async function startWorkflow(env, file) {
+  const r = await fetch(`https://api.github.com/repos/Digifais/bisbound/actions/workflows/${file}/dispatches`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${env.GITHUB_TOKEN}`,
@@ -661,9 +667,9 @@ function loadSigner(env) {
   return signer;
 }
 // The roster refresh's sign-in: GitHub's OIDC token for the workflow, checked against GitHub's public keys, gets a
-// Firebase sign-in as svc-roster. Only the guide check's workflow on main of this repository gets one.
+// Firebase sign-in as svc-roster. Only the roster workflow (roster.yml) on main of this repository gets one.
 const GH_ISSUER = 'https://token.actions.githubusercontent.com';
-const ROSTER = { uid: 'svc-roster', aud: 'bisbound-roster', repo: 'Digifais/bisbound', workflow: 'Digifais/bisbound/.github/workflows/guide-check.yml@refs/heads/main' };
+const ROSTER = { uid: 'svc-roster', aud: 'bisbound-roster', repo: 'Digifais/bisbound', workflow: 'Digifais/bisbound/.github/workflows/roster.yml@refs/heads/main' };
 let ghKeys = null; // { keys: Map kid → CryptoKey, until, at }
 async function githubKey(kid) {
   const now = Date.now();
