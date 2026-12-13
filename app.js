@@ -2287,12 +2287,18 @@
     return `<section class="frame whopage">
       <div class="frame-title"><span style="color:${classColor(card.cls)}">${name}</span><small>${lvl ? `Level ${lvl} ` : ''}${esc((RACES[card.race] || {}).name || '')} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc(specLabel(card.cls, card.spec))}${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? ` / ${esc(specLabel(card.cls, card.spec2))}` : ''}${m ? ` · ${esc(m.name)} ${statusChip(m.status)}` : ''}</small></div>
       ${back}${note}
+      ${card.updatedAt ? `<p class="muted whoupd">${cardUpdated(card, 'Roster card updated')}.</p>` : ''}
       ${b ? renderWhoGear(card, b, pc) : ''}
     </section>
     ${b && Array.isArray(b.talents) ? renderWhoTalents(card, b.talents) : ''}
     ${renderWhoNeeds(card, pc)}`;
   }
 
+  // When a card last changed, and whether the roster refresh did it from Battle.net (by: 'roster', tools/roster-refresh.mjs)
+  function cardUpdated(card, what = 'Updated') {
+    const t = Number(card.updatedAt) || 0;
+    return t ? `<span title="${esc(new Date(t).toLocaleString('en-GB'))}">${what}${card.by === 'roster' ? ' from Battle.net' : ''} ${ago(t)}</span>` : '';
+  }
   function renderRoster() {
     const byUid = new Map();
     for (const card of G.cards) { if (!byUid.has(card.uid)) byUid.set(card.uid, []); byUid.get(card.uid).push(card); }
@@ -2309,7 +2315,8 @@
             <span class="xp mini" title="${esc(cardListName(card))} BiS"><span class="fill" style="width:${Number(card.pct) || 0}%"></span><span class="txt">${Number(card.pct) || 0}%</span></span></div>
             ${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? `<div class="mchar off"><img src="${ICON(specIcon(card.cls, card.spec2), 'small')}" alt="">
               <span class="muted">Off spec: ${esc(specLabel(card.cls, card.spec2))}</span>
-              <span class="xp mini" title="Off-spec BiS"><span class="fill" style="width:${Number(card.pct2) || 0}%"></span><span class="txt">${Number(card.pct2) || 0}%</span></span></div>` : ''}</a>`).join('') : '<div class="mchar muted">No characters shared yet</div>'}
+              <span class="xp mini" title="Off-spec BiS"><span class="fill" style="width:${Number(card.pct2) || 0}%"></span><span class="txt">${Number(card.pct2) || 0}%</span></span></div>` : ''}
+            ${card.updatedAt ? `<div class="mupd muted">${cardUpdated(card)}</div>` : ''}</a>`).join('') : '<div class="mchar muted">No characters shared yet</div>'}
         </div>`;
       }).join('')}</div>
       ${G.me.via === 'invite' ? '<div class="row gleave"><button class="btn dark sm" data-act="gleave">Leave guild</button></div>' : ''}

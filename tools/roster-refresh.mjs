@@ -11,7 +11,9 @@
    It signs in through the Worker with GitHub's sign-in for this workflow (POST /roster/token): no secret here.
    Needs Node 20 or newer. Run by hand: node tools/roster-refresh.mjs (only works inside that workflow on GitHub).
    For a test, these point it elsewhere: ROSTER_ID_TOKEN (a Firebase sign-in to use), ROSTER_PROJECT, ROSTER_WORKER
-   (the Worker's address), ROSTER_FIRESTORE (Firestore's REST address). */
+   (the Worker's address), ROSTER_FIRESTORE (Firestore's REST address).
+   The repository is public, and so is this job's log: it says how many characters it updated, never which ones (no
+   names, no account ids). The site shows each card's last update to the guild instead. */
 import { readFileSync, appendFileSync } from 'node:fs';
 import vm from 'node:vm';
 
@@ -76,7 +78,11 @@ async function fs(method, parts, { body, query = '' } = {}) {
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   if (method === 'GET' && res.status === 404) return null;
-  if (!res.ok) throw new Error(`Firestore ${method} ${parts.join('/')}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) {
+    // the log is public: the kind of document and Firestore's reason, not whose it is
+    const why = await res.json().then(x => (x && x.error && x.error.status) || '', () => '');
+    throw new Error(`Firestore ${method} ${parts.map((x, i) => (i % 2 ? '…' : x)).join('/')}: ${res.status} ${why}`.trim());
+  }
   return res.json();
 }
 const getDoc = async parts => { const d = await fs('GET', parts); return d && fromFields(d.fields); };
@@ -102,7 +108,8 @@ async function refresh(gid, cid, card) {
     await fs('DELETE', ['users', owner, 'bnet', charId]);
     hidden = true;
   } else if (!res.ok) {
-    throw new Error(`Battle.net, through the Worker: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    const why = await res.json().then(x => [x.error, x.detail, x.status].filter(Boolean).join(' '), () => '');
+    throw new Error(`Battle.net, through the Worker: ${res.status} ${why}`.trim());
   } else {
     const b = CORE.bnetData(await res.json(), Date.now());
     Object.assign(c, b, { bnetAt: b.worn.at });
@@ -112,7 +119,7 @@ async function refresh(gid, cid, card) {
       expireAt: new Date(b.worn.at + KEEP),
     });
   }
-  const fresh = { ...CORE.cardOf(c, owner), auto: true };
+  const fresh = { ...CORE.cardOf(c, owner), auto: true, by: 'roster' }; // by: the site shows it was updated from Battle.net
   if (CORE.cardKey(fresh) === CORE.cardKey(card)) return hidden ? 'hidden' : 'same';
   // only a card that is still there: a player who left in the meantime stays gone
   await setDoc(['guilds', gid, 'chars', cid], fresh, '?currentDocument.exists=true');
@@ -136,10 +143,10 @@ async function main() {
 
   const count = { updated: 0, same: 0, off: 0, hidden: 0, noname: 0, gone: 0, failed: 0 };
   const failed = [];
-  for (const [cid, card] of cards) {
+  for (const [n, [cid, card]] of cards.entries()) {
     try { count[await refresh(gid, cid, card)]++; } catch (e) {
       count.failed++;
-      failed.push(`${card.name || cid}: ${String((e && e.message) || e)}`);
+      failed.push(`character ${n + 1} of ${cards.length}: ${String((e && e.message) || e)}`); // no name: the log is public
     }
     await sleep(PAUSE);
   }
