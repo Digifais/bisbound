@@ -40,6 +40,8 @@
   const ENCHANTING = 3; // Profession.Enchanting: only an enchanter keeps ring enchants
   // WoWSims' default precision: Simulate's Target ± (ROUND_DEFAULT_TARGET_ERROR_PCT), on the role's number
   const TARGET_PCT = 0.1;
+  // a search's Batches can be rougher or finer (BiSbound's Precision slider); its two Simulate numbers stay at TARGET_PCT
+  const batchPct = x => (Number.isFinite(x) && x >= 0.05 && x <= 1 ? Math.round(x * 100) / 100 : TARGET_PCT);
   const PRECISION_METRIC = { dps: 'PrecisionMetricDps', hps: 'PrecisionMetricHps', tps: 'PrecisionMetricTps' };
   const BLOCK = 100; // ROUND_BLOCK_ITERATIONS: a lane's block k runs iterations 100·k to 100·k + 99, at the seed + 100·k
   // A Batch's result is fixed by what goes into it: WoWSims' engine, the request (settings, items, seed, precision) and
@@ -68,7 +70,9 @@
   });
 
   /* ---------- the engine ---------- */
-  function boot() {
+  // cores: how many workers run blocks, as chosen on the Sim tab; without a choice, as below. BiSbound starts a new engine
+  // when the choice changes, so the first search's choice holds for this one.
+  function boot(cores) {
     return (booting ||= (async () => {
       if (typeof WebAssembly === 'undefined' || typeof DecompressionStream === 'undefined' || typeof Worker === 'undefined' || typeof BigInt === 'undefined') {
         throw new Error('This browser is too old for the WoWSims engine. Try a current Chrome, Edge, Firefox or Safari.');
@@ -80,7 +84,8 @@
       readSchema(bytes);
       // a core left for the page; each worker holds its own copy of the engine (about 75 MB), so fewer on a small phone.
       // The session worker mostly waits, so it takes no core of its own.
-      const n = Math.max(1, Math.min(navigator.deviceMemory && navigator.deviceMemory <= 4 ? 2 : 10, (navigator.hardwareConcurrency || 2) - 1));
+      const n = Number.isInteger(cores) && cores > 0 ? Math.min(cores, navigator.hardwareConcurrency || cores, 64)
+        : Math.max(1, Math.min(navigator.deviceMemory && navigator.deviceMemory <= 4 ? 2 : 10, (navigator.hardwareConcurrency || 2) - 1));
       const started = await Promise.allSettled(Array.from({ length: n + 1 }, () => startWorker(module)));
       const ok = started.filter(s => s.status === 'fulfilled').map(s => s.value);
       if (!ok.length) throw started[0].reason;
@@ -851,7 +856,7 @@
   // lanes leave and when it's done (runConcurrentBulkSim in ui/sim/wasm/bulk_sim/index.ts, on runLanes). gears: the
   // baseline, then the candidates, as 17 slots.
   // known: the Batches kept from earlier searches, by key. A Batch in it isn't run: it comes back as { hit }.
-  async function batch(job, s, player, gears, kind, onRound, known) {
+  async function batch(job, s, player, gears, kind, onRound, known, pct = TARGET_PCT) {
     const specs = gears.map(equipment), json = specs.map(g => JSON.stringify(g));
     // wowsims.com's seed for a Batch of gear sets it's given: its content, hashed (sim.ts, runBulkSim)
     const seed = seedOf(hashString(hashString(json[0]) + hashString('{}') + hashString(json.slice(1).join(','))));
@@ -860,7 +865,7 @@
     const raid = raidOf(s, player, gears[0], gears.flat(), stones ? [STONE, WEIGHTSTONE] : []);
     const baseRequest = {
       requestId: id, type: 'SimTypeIndividual', raid, encounter: s.encounter || {},
-      simOptions: { iterations: 0, randomSeed: String(seed), saveAllValues: true, precision: { targetErrorPct: TARGET_PCT, metric: PRECISION_METRIC[kind] || PRECISION_METRIC.dps } },
+      simOptions: { iterations: 0, randomSeed: String(seed), saveAllValues: true, precision: { targetErrorPct: pct, metric: PRECISION_METRIC[kind] || PRECISION_METRIC.dps } },
     };
     // everything the ranking depends on; the request's ID is only a name
     const key = engineId ? hashKey([KEY_V, engineId, kind, JSON.stringify(Object.assign({}, baseRequest, { requestId: '' })), ...json].join('\n')) : '';
@@ -957,13 +962,14 @@
     const job = m.job;
     cancelled.delete(job);
     post({ op: 'progress', job, stage: 'load' });
-    await boot();
+    await boot(m.cores);
     const check = () => { if (cancelled.has(job)) throw new Error('cancelled'); };
     check();
     const s = m.settings || {};
     const player = Object.assign({}, s.player || {});
     if (m.race) player.race = m.race;
     const kind = PRECISION_METRIC[m.metric] ? m.metric : 'dps';
+    const pct = batchPct(Number(m.target)); // the Batches' Target ±
     const enchanter = [player.profession1, player.profession2].some(p => p === ENCHANTING || p === 'Enchanting');
 
     // your gear; an item WoWSims doesn't know yet is left out (an empty slot), and said so
@@ -1106,7 +1112,7 @@
             if (now - last < 250 && !d.end) return;
             last = now;
             post(Object.assign({ op: 'progress', job, stage: 'batch', sets: list.length + 1, lanes, it, workers: workers.filter(wk => !wk.dead).length }, label));
-          }, known);
+          }, known, pct);
           let base, rows; // rows: [candidate, mean, paired error]
           if (hit) {
             ({ b: base, r: rows, it } = hit);
@@ -1219,7 +1225,7 @@
     runners.forEach(r => r && (note(r.id, r.rs), note(r.with, r.withRs)));
     post({
       op: 'result', job, set, twoHand: twoHand(S[14]), runners, meta, suffixes, v0: fB.avg, v: fS.avg, err: paired(fB.all, fS.all),
-      stats: { base: sB, set: sS }, rounds: round, batches, iterations, seed: simSeed, target: TARGET_PCT, n0: fB.n, n: fS.n,
+      stats: { base: sB, set: sS }, rounds: round, batches, iterations, seed: simSeed, target: TARGET_PCT, batchTarget: pct, n0: fB.n, n: fS.n,
       race: player.race || '', missing, random, unknownWorn, failed: [...failed], link,
     });
   }

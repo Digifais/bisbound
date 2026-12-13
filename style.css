@@ -1169,6 +1169,9 @@ button.gempty:hover, .picking button.gempty { border-color: var(--gold-dim); col
 .rankopts { display: flex; gap: 0.5rem 1.125rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.625rem; }
 .rankopts label { display: inline-flex; gap: 0.5rem; align-items: center; font: 700 0.875rem 'Alegreya SC', serif; color: var(--muted); }
 .rankopts .hint { margin: 0; }
+.rankopts input[type=range] { width: 10rem; accent-color: var(--gold-2); cursor: pointer; }
+.rankopts input[type=range]:disabled { cursor: default; opacity: .5; }
+.pctout { min-width: 10.5rem; font: 500 0.9375rem 'Alegreya', serif; color: var(--gold); }
 .rankraids { display: inline-flex; gap: 0.25rem 1rem; flex-wrap: wrap; }
 .toggle:disabled { opacity: .5; cursor: default; }
 .rankprog { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin: 0.25rem 0 0.375rem; }
