@@ -689,6 +689,19 @@
       </span>
     </button>`;
   }
+  // An off hand you wear in the game while your settings say two-hander: the site has no off-hand slot then, so it
+  // shows what you wear, ungraded, and says why
+  function offhandWorn(x) {
+    const gi = guideByWh(x.id);
+    const meta = META.item[x.id] || {};
+    const q = gi ? quality(gi) : meta.q ?? x.q ?? 1;
+    const name = gi ? gi.name : meta.n || x.name || '';
+    const img = gi ? ICON(iconOf(gi)) : x.i ? syncIcon(x.i) : ICON(meta.i || 'inventoryslot_offhand');
+    return `<div class="dslot ghost" title="You wear this off hand in the game, but your settings say you use a two-hander, so it isn't graded. Change it under Settings.">
+      <span class="slot q${q}"><img src="${img}" alt=""></span>
+      <span class="dtext"><span class="dlabel">Off Hand</span><span class="dname q${q}" data-wh-item="${x.id}">${esc(name)}</span></span>
+    </div>`;
+  }
   function dollSlot(inf, idx, side) {
     const worn = wornFor(inf.key, idx);
     if (worn !== undefined) return wornSlot(inf, idx, side, worn);
@@ -739,10 +752,10 @@
           </div>
           <div class="doll-bottom">
             ${twoH ? dollSlot(infos.twohand, 0, '') : dollSlot(infos.mainhand, 0, '')}
-            ${twoH && !wornFor('offhand', 0) ? `<div class="dslot ghost" title="Off hand is locked: you use a two-hander. Change it under Settings.">
+            ${!twoH ? dollSlot(infos.offhand, 0, '') : wornFor('offhand', 0) ? offhandWorn(wornFor('offhand', 0)) : `<div class="dslot ghost" title="Off hand is locked: you use a two-hander. Change it under Settings.">
               <span class="slot ${wpn ? 'q' + quality(wpn) : 'empty'}"><img src="${wpn ? ICON(iconOf(wpn)) : ICON('inventoryslot_offhand')}" alt=""></span>
               <span class="dtext"><span class="dlabel">Off Hand</span><span class="dname none">Two-hander</span></span>
-            </div>` : dollSlot(infos.offhand, 0, '')}
+            </div>`}
             ${dollSlot(infos.ranged, 0, '')}
           </div>
         </div>
