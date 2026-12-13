@@ -1378,7 +1378,8 @@
         + bisResults(c, rec);
     }
     return `<section class="simrank" aria-labelledby="simrank-h">${head}
-      <p class="hint">Builds the gear set with the most ${M} from your own gear, the drops from ${raids} that you can use, and the guide's whole pre-raid list for ${esc(specLabel(c.cls, c.spec))}, whatever your rules under Settings. Every choice is made by WoWSims' own Batch, run in this browser, so you don't have to wait for the guides.</p>
+      <p class="hint">Builds the gear set with the most ${M} from your own gear, the drops from ${raids} that you can use, and the guide's whole pre-raid list for ${esc(specLabel(c.cls, c.spec))}, whatever your rules under Settings. Every choice is made by WoWSims' own Batch, run in this browser, so you don't have to wait for the guides.${M === 'threat'
+        ? " The Batch tab on wowsims.com ranks tanks by DPS instead, so its rows differ. The gear with the most threat isn't always the safest: WoWSims' Results tab shows your chance of death." : ''}</p>
       ${body}
     </section>`;
   }
@@ -1415,7 +1416,7 @@
         ${HW_CORES > 1 ? `<label>CPU cores <select data-bis="cores"${dis}><option value="0">Automatic (${AUTO_CORES} of ${HW_CORES})</option>${Array.from({ length: HW_CORES }, (_, i) => i + 1)
           .map(k => `<option value="${k}"${k === opts.cores ? ' selected' : ''}>${k}</option>`).join('')}</select></label>` : ''}
       </div>
-      <p class="hint">Precision is WoWSims' Target ± for each Batch: ±0.1% is WoWSims' own and gives the rows of wowsims.com's Batch tab. Further right is faster but rougher: at ±1%, items less than about 1% apart can come out in either order. The two ${bisMetric(c) === 'tps' ? 'TPS' : 'DPS'} numbers of the result stay at ±0.1%.${HW_CORES > 1 ? ' Fewer cores leave more of this computer for the rest, like WoW.' : ''} Both stay in this browser.</p>
+      <p class="hint">Precision is WoWSims' Target ± for each Batch: ±0.1% is WoWSims' own${bisMetric(c) === 'tps' ? '' : " and gives the rows of wowsims.com's Batch tab"}. Further right is faster but rougher: at ±1%, items less than about 1% apart can come out in either order. The two ${bisMetric(c) === 'tps' ? 'TPS' : 'DPS'} numbers of the result stay at ±0.1%.${HW_CORES > 1 ? ' Fewer cores leave more of this computer for the rest, like WoW.' : ''} Both stay in this browser.</p>
       ${running ? '' : `<div class="rankopts">
         <button class="btn" data-act="bisrun"${other || !n ? ' disabled' : ''}>${readBis(c) ? 'Find it again' : 'Find my best gear'}</button>
         <span class="hint">${plural(n, 'item')} to choose from. Takes several minutes the first time: BiSbound keeps what it simmed, so the next search only sims what changed.</span>
