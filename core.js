@@ -1,5 +1,6 @@
 /* BiSbound: the BiS maths, shared by the site (app.js) and the roster refresh every hour (tools/roster-refresh.mjs).
-   It needs data.js, gear.js and meta.js before it, and nothing else: no page, no storage. A character goes in, its
+   It needs data.js, gear.js and meta.js before it, and loot.js too where the raids' loot should place the guides'
+   unconfirmed raid drops (see fixSources); nothing else: no page, no storage. A character goes in, its
    progress, upgrades and guild card come out, so the site and the refresh always count the same way. */
 'use strict';
 const CORE = (() => {
@@ -109,6 +110,72 @@ const CORE = (() => {
       set: (t, k, v) => { if (k === 'spec') t.spec2 = v; else if (k === 'weapon') t.weapon2 = v; else t[k] = v; return true; },
     });
   }
+
+  /* ================= where items come from ================= */
+  // The guides' source column, made clearer where it doesn't place an item (Wowhead calls many of WoW: Forever's new
+  // raid drops "Unconfirmed" or "Unknown"). In this order: a raid drop the raids' loot list knows (loot.js, softres.it)
+  // goes to its raid and boss; an item another guide places takes that guide's source; an item made from a recipe is
+  // crafted, a Darkmoon card comes from the Faire, a reputation reward a guide names only in words is one. What's still
+  // unplaced gets a note that says so. Runs once, when this file loads, so the site and the roster refresh place (and
+  // rule out) every item the same way.
+  const RECIPE = /^(Pattern|Formula|Schematic|Plans|Recipe|Design|Manual|Technique): /;
+  const PROF_OF = { Formula: 'Enchanting', Schematic: 'Engineering', Plans: 'Blacksmithing', Design: 'Jewelcrafting' };
+  const REP_NOTE = /\b(exalted|revered|honored|friendly|reputation)\b/i;
+  const unplaced = s => s.k === 'other' || s.k === 'container' || (s.k === 'object' && !s.zone);
+  function fixSources() {
+    const loot = typeof RAID_LOOT === 'object' && RAID_LOOT ? RAID_LOOT : {};
+    const raidZone = Object.fromEntries((loot.raids || []).map(r => [r.key, r.zone]));
+    const drops = new Map((loot.items || []).filter(x => raidZone[x.r]).map(x => [x.id, x]));
+    const npcOf = new Map(); // NPC name → id, 0 when two NPCs share it
+    for (const [id, m] of Object.entries(META.npc || {})) if (m && m.n) npcOf.set(m.n, npcOf.has(m.n) ? 0 : Number(id));
+    const lists = [];
+    for (const sp of Object.values(SPECS)) lists.push(sp.items || [], ...Object.values(sp.raids || {}).map(r => r.items || []));
+    // the bosses the guides name in each zone, for a loot list name that's spelled a little differently
+    // ("Kathris the Haunted" is "Kathris" to Wowhead, "Bandalar" is "Bandalar, Summit Guardian")
+    const zoneNpcs = new Map();
+    for (const list of lists) for (const i of list) if (i.src && i.src.k === 'boss' && i.src.npc && i.src.zone) (zoneNpcs.get(i.src.zone) || zoneNpcs.set(i.src.zone, new Set()).get(i.src.zone)).add(i.src.npc);
+    const bossOf = (name, zone) => {
+      if (npcOf.get(name)) return npcOf.get(name);
+      const near = [...(zoneNpcs.get(zone) || [])].filter(id => {
+        const n = (META.npc[id] || {}).n || '';
+        return n && (name.startsWith(n + ' ') || n.startsWith(name + ',') || n.startsWith(name + ' '));
+      });
+      return near.length === 1 ? near[0] : 0;
+    };
+    // what all the guides together say about an item
+    const known = new Map(), repNote = new Map(), raidNote = new Set();
+    for (const list of lists) {
+      for (const i of list) {
+        const s = i.src || (i.src = { k: 'other' });
+        if (!unplaced(s)) { if (!known.has(i.id)) known.set(i.id, s); continue; }
+        if (s.k === 'other' && REP_NOTE.test(s.note || '') && !repNote.has(i.id)) repNote.set(i.id, s.note);
+        if (s.k === 'other' && /\braid\b/i.test(s.note || '')) raidNote.add(i.id);
+      }
+    }
+    const place = (id, s) => {
+      if (!unplaced(s)) return s;
+      const d = drops.get(id);
+      if (d) {
+        const zone = raidZone[d.r];
+        if (/^trash$/i.test(d.b || '')) return { k: 'trash', zone };
+        const npc = d.b && bossOf(d.b, zone);
+        return npc ? { k: 'boss', npc, zone } : { k: 'zone', zone, note: d.b || 'Raid drop' };
+      }
+      if (known.has(id)) return { ...known.get(id) };
+      const from = s.k === 'container' && s.item ? (META.item[s.item] || {}).n || '' : '';
+      const recipe = RECIPE.exec(from);
+      if (recipe) return PROF_OF[recipe[1]] ? { k: 'craft', prof: PROF_OF[recipe[1]] } : { k: 'craft' };
+      if (/ Deck$/.test(from)) return { k: 'dmf' };
+      if (repNote.has(id)) return { k: 'rep', note: repNote.get(id) };
+      if (s.k !== 'other') return s; // from a container, or an object somewhere: the row says which
+      if (raidNote.has(id) || !s.note || /^\s*(unconfirmed|unknown)\b/i.test(s.note)) {
+        return { k: 'other', note: raidNote.has(id) ? 'Raid drop, boss not known yet' : "Where it comes from isn't known yet" };
+      }
+      return s; // the guide's own words
+    };
+    for (const list of lists) for (const i of list) i.src = place(i.id, i.src);
+  }
+  fixSources();
 
   /* ================= gear ================= */
   const itemCache = new Map();

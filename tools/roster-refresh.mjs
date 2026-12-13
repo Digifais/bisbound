@@ -19,8 +19,8 @@ import vm from 'node:vm';
 
 const ROOT = new URL('..', import.meta.url);
 const read = f => readFileSync(new URL(f, ROOT), 'utf8');
-// the site's own lists and maths: data.js, gear.js, meta.js and core.js, as the page loads them
-const CORE = vm.runInNewContext(['data.js', 'gear.js', 'meta.js', 'core.js'].map(read).join('\n;\n') + '\n;CORE', {}, { filename: 'bisbound' });
+// the site's own lists and maths: data.js, gear.js, meta.js, loot.js and core.js, as the page loads them
+const CORE = vm.runInNewContext(['data.js', 'gear.js', 'meta.js', 'loot.js', 'core.js'].map(read).join('\n;\n') + '\n;CORE', {}, { filename: 'bisbound' });
 const WORKER = process.env.ROSTER_WORKER || (/const BNET_URL = '([^']+)'/.exec(read('app.js')) || [])[1];
 const FIRESTORE = process.env.ROSTER_FIRESTORE || 'https://firestore.googleapis.com/v1';
 const SITE = 'https://bisbound.com'; // the Worker answers this site's address

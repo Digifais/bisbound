@@ -487,7 +487,7 @@
         bits.push(`${s.npc ? npcLink(s.npc) : 'Vendor'}${s.zone && zoneName(s.zone) ? ' · ' + esc(zoneName(s.zone)) : ''}`);
         if (s.faction) bits.push('<span class="chip">Reputation</span>');
         break;
-      case 'rep': bits.push('Reputation reward'); break;
+      case 'rep': bits.push(s.note ? `Reputation: ${esc(s.note)}` : 'Reputation reward'); break;
       case 'craft': bits.push(`Crafted${s.prof ? ': ' + esc(s.prof) : ''}`); break;
       case 'boe': bits.push('World drop (Bind on Equip)'); break;
       case 'pvp': bits.push('PvP reward'); break;
@@ -831,11 +831,13 @@
     const canBuy = it.cost && C.reals >= it.cost;
     const quest = !it.custom && it.src.k === 'quest' && it.src.quest ? ` · <span class="chip quest">Quest: ${questLink(it.src.quest)}</span>` : '';
     const rep = e.replaces ? ` · <span class="rep">replaces ${esc(e.replaces.name)}</span>` : '';
+    // where it comes from, when its card doesn't say: Other sources, and reputation the guide names only in words
+    const from = !it.custom && (instKeyOf(it) === 'other' || (it.src.k === 'rep' && it.src.note)) ? ` · <span class="from">${sourceHTML(it, { withInst: false })}</span>` : '';
     return `<div class="prow ${e.side ? 'side' : ''} ${canBuy ? 'can-buy' : ''}">
       <button class="check" data-act="have" data-id="${esc(it.id)}" data-slot="${esc(e.slot.key)}" title="Got it!" aria-label="Got ${esc(it.name)}">✓</button>
       ${slotIcon(it)}
       <div>${itemLink(it)}
-        <div class="meta">${esc(slotName(e.slot.key))}${isOwned(it) && !hasTwo(it) && HAND_KEYS.includes(e.slot.key) ? ' · 2nd copy' : ''}${it.cost ? ` · ${coin(it.cost)}${canBuy ? ' <b style="color:var(--gold)">can buy now!</b>' : ''}` : ''}${quest}${e.side ? ' · sidegrade' : ''}${rep}</div>
+        <div class="meta">${esc(slotName(e.slot.key))}${isOwned(it) && !hasTwo(it) && HAND_KEYS.includes(e.slot.key) ? ' · 2nd copy' : ''}${it.cost ? ` · ${coin(it.cost)}${canBuy ? ' <b style="color:var(--gold)">can buy now!</b>' : ''}` : ''}${quest}${from}${e.side ? ' · sidegrade' : ''}${rep}</div>
       </div>
       <div class="pright">${wishBtn(it, infoFor(e.slot.key))}${rankBadge(it.r)}</div>
     </div>`;
