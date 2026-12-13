@@ -1132,7 +1132,11 @@
         if (itemOf(k).unique) { if (seen.has(iid(k))) return false; seen.add(iid(k)); }
       }
       const one = (a, b) => keys[a] && keys[b] && iid(keys[a]) === iid(keys[b]);
-      if (one(10, 11) || one(12, 13)) return false; // two of one ring or trinket: no
+      // and two rings or trinkets of one unique-equipped group (WoWSims' limitCategory: the Watchers' four Signets of
+      // Brilliance, Don Julio's and Don Rodrigo's Band), which WoWSims' own Batch won't pair either
+      const lc = n => (keys[n] && Number((itemOf(keys[n]) || {}).limitCategory)) || 0;
+      const group = (a, b) => lc(a) !== 0 && lc(a) === lc(b);
+      if (one(10, 11) || one(12, 13) || group(10, 11) || group(12, 13)) return false; // two of one ring or trinket: no
       return !(twoHand(keys[14]) && keys[15]);
     };
     const apply = (keys, ch) => {

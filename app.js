@@ -1176,8 +1176,9 @@
     for (const i of prePool(c)) out.set(i.id, Object.assign(out.get(i.id) || { id: i.id, from: 'pre' }, { slot: i.slot }));
     return [...out.values()];
   }
-  // How BiSbound searches: 2 from v102, which adds every item in WoWSims' list that the character can use
-  const BIS_SEARCH = 2;
+  // How BiSbound searches: 2 from v102, which adds every item in WoWSims' list that the character can use; 3 from v103,
+  // which no longer pairs two rings or trinkets of one unique-equipped group (the Watchers' signets)
+  const BIS_SEARCH = 3;
   // The items a search chose from, as a short checksum, so a result found from other items says so
   const poolSig = pool => pool.map(p => p.id).sort((a, b) => a - b).join(',').split('')
     .reduce((h, ch) => Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261).toString(36);
@@ -1590,7 +1591,8 @@
     const from = BIS_BASES[res.base] ? BIS_BASES[res.base][1] : 'your gear';
     // why the result no longer holds, as one sentence
     const outdated = [changed && `${esc(from)} changed`, stale && 'your WoWSims settings changed', moved && 'the item list changed',
-      (!res.seed || (res.sv || 1) < BIS_SEARCH) && 'BiSbound searches more items now'].filter(Boolean);
+      (!res.seed || (res.sv || 1) < 2) && 'BiSbound searches more items now',
+      res.sv === 2 && 'it could pick two rings or trinkets you can wear only one of'].filter(Boolean);
     const d = res.v != null && res.v0 != null ? res.v - res.v0 : null;
     const owned = ownedIds(c);
     const bare = res.base === 'export' ? 0 : base.slice(0, 15).filter(x => !x).length;
