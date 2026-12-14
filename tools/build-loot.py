@@ -115,16 +115,23 @@ def main():
 
     # raid drops on the guides' lists that softres.it doesn't list (yet)
     zones = {z: k for k, (_, z) in RAIDS.items()}
-    for spec in specs.values():
-        lists = [spec['items']] + [l['items'] for l in (spec.get('raids') or {}).values()]
-        for it in (x for l in lists for x in l):
-            iid, src = it['id'], it.get('src') or {}
-            npc = meta['npc'].get(str(src.get('npc')), {}) if src.get('npc') else {}
-            raid = zones.get(src.get('zone') or npc.get('z'))
-            unconfirmed = src.get('k') == 'other' and 'raid' in ((src.get('note') or '') + (it.get('note') or '')).lower()
-            if iid in out or iid not in items or not (raid or unconfirmed):
-                continue
-            out[iid] = entry(items[iid], raid or '', npc.get('n'), None, None)
+    guide_items = [x for spec in specs.values()
+                   for l in [spec['items']] + [r['items'] for r in (spec.get('raids') or {}).values()] for x in l]
+    # an item WoWSims or another guide says comes from somewhere other than a drop (reputation, a vendor, a quest, a
+    # profession, PvP) isn't a raid drop because a guide put it under a "Raid" heading without a source: Elemental
+    # Shaman's "Raid BiS Rings" has Warden's Signet of Brilliance, a reward from The Watchers
+    not_dropped = {i['id'] for i in db['items'] if any(k != 'drop' for s in i.get('sources') or [] for k in s)}
+    not_dropped |= {x['id'] for x in guide_items
+                    if (x.get('src') or {}).get('k') in ('rep', 'vendor', 'quest', 'craft', 'pvp', 'dmf', 't05')}
+    for it in guide_items:
+        iid, src = it['id'], it.get('src') or {}
+        npc = meta['npc'].get(str(src.get('npc')), {}) if src.get('npc') else {}
+        raid = zones.get(src.get('zone') or npc.get('z'))
+        unconfirmed = (src.get('k') == 'other' and iid not in not_dropped
+                       and 'raid' in ((src.get('note') or '') + (it.get('note') or '')).lower())
+        if iid in out or iid not in items or not (raid or unconfirmed):
+            continue
+        out[iid] = entry(items[iid], raid or '', npc.get('n'), None, None)
 
     # an icon WoWSims doesn't have yet: from the Wowhead tooltips in meta.js, else the item's own tooltip
     for e in out.values():

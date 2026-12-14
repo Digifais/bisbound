@@ -1491,7 +1491,11 @@
     if (pre) return `<span class="chip">Pre-raid list</span><span>${sourceHTML(pre)}</span>`;
     if (own) return '<span>Your gear</span>';
     const src = res && res.sources && res.sources[id];
-    return src ? `<span class="chip">WoWSims' item list</span>${src !== '?' ? `<span>${esc(src)}</span>` : ''}` : '';
+    if (src) return `<span class="chip">WoWSims' item list</span>${src !== '?' ? `<span>${esc(src)}</span>` : ''}`;
+    // gear found while the item was on the raids' list by mistake (Warden's Signet of Brilliance, a reward from The
+    // Watchers, until v105): where the guides say it comes from
+    const guide = ITEM_SRC.get(id);
+    return guide && guide.k !== 'other' ? `<span>${sourceHTML({ src: guide })}</span>` : '';
   }
   const Z95 = 1.96; // WoWSims' rounds.Z95: its Batch ties a row with the gear it started from within this many paired standard errors
   const fmtN = x => (Math.abs(x) >= 100 ? Math.round(x).toLocaleString('en') : x.toFixed(1));
