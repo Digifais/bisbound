@@ -5162,8 +5162,11 @@
   });
 
   // A new version on the site: reload this tab when you're not looking at it (or the moment you come back),
-  // so a tab left open never keeps saving with old code. Never while changes are still waiting to be saved.
+  // so a tab left open never keeps saving with old code. Never while changes are still waiting to be saved, nor
+  // while a reload would end a sim: your best raid gear search, a result this browser couldn't store, or WoWSims on
+  // the Sim tab (it can't say whether it's simming). Then the bar, and the reload comes once that's over.
   let newVersion = false, lastCheck = 0;
+  const simBusy = () => !!(BIS && !BIS.error) || bisMem.size > 0 || (UI.tab === 'sim' && !!(SIM && SIM.frame));
   async function checkVersion(mayReload) {
     if (APP_V && !newVersion && Date.now() - lastCheck > 5 * 60e3) {
       lastCheck = Date.now();
@@ -5174,12 +5177,15 @@
       } catch { return; }
     }
     if (!newVersion) return;
-    if (mayReload && !pendingWork() && !net.down) { location.reload(); return; }
+    if (mayReload && !pendingWork() && !simBusy() && !net.down) { location.reload(); return; }
     if (!document.getElementById('updatebar')) {
       const bar = document.createElement('div');
       bar.id = 'updatebar'; bar.className = 'updatebar'; bar.setAttribute('role', 'status');
       bar.innerHTML = '<span>A new version of BiSbound is out.</span><button class="btn sm" type="button">Reload</button>';
-      bar.querySelector('button').onclick = () => location.reload();
+      bar.querySelector('button').onclick = () => {
+        if (BIS && !BIS.error && !confirm('Reloading stops your best raid gear search. Reload anyway?')) return;
+        location.reload();
+      };
       document.body.appendChild(bar);
     }
   }
