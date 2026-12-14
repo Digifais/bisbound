@@ -1177,7 +1177,8 @@
     return [...out.values()];
   }
   // How BiSbound searches: 2 from v102, which adds every item in WoWSims' list that the character can use; 3 from v103,
-  // which no longer pairs two rings or trinkets of one unique-equipped group (the Watchers' signets)
+  // which no longer pairs two rings or trinkets of one unique-equipped group (the Watchers' signets), and tries two
+  // changes at once when a round keeps the set
   const BIS_SEARCH = 3;
   // The items a search chose from, as a short checksum, so a result found from other items says so
   const poolSig = pool => pool.map(p => p.id).sort((a, b) => a - b).join(',').split('')
@@ -1344,7 +1345,7 @@
     const s = Math.round((Date.now() - r.t0) / 1000), took = ` · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
     if (r.stage === 'base') return `Simming your gear, as WoWSims' Simulate does${took}`;
     if (r.stage === 'batch') {
-      const what = r.set === '*' ? "the tier sets' pieces together" : r.set ? `the ${r.set} pieces together` : (r.slots || []).map(n => simSlotName(C, n)).join(' and ');
+      const what = r.set === '*' ? "the tier sets' pieces together" : r.set === '2' ? 'two changes at once' : r.set === '2+' ? 'the best pairs again, with their own seed' : r.set ? `the ${r.set} pieces together` : (r.slots || []).map(n => simSlotName(C, n)).join(' and ');
       return `WoWSims Batch ${r.batch} of ${r.of}${r.round > 1 ? `, round ${r.round}` : ''}: ${what}${r.sets ? `, ${plural(r.sets, 'gear set')}` : ''}${took}`;
     }
     if (r.stage === 'final') return `Simming the set and its stats${took}`;
@@ -1609,7 +1610,7 @@
         <div class="bisdoll">${BIS_COLS.map(col => `<div class="col">${col.map(n => bisSlot(c, res, n, base, owned)).join('')}</div>`).join('')}</div>
         ${bisStats(c, res)}
       </div>
-      <p class="hint">Each slot's items went into a WoWSims Batch against the rest of this gear (both hands together, and each tier set on 2, 3 or more of its slots together), round after round, until a whole round kept the gear. “Next best” is the best other item in that slot's last Batch: what you lose without it. An item with a random enchantment (“of the Owl”) went in once per enchantment; the one shown sims best.</p>
+      <p class="hint">Each slot's items went into a WoWSims Batch against the rest of this gear (both hands together, and each tier set on 2, 3 or more of its slots together), round after round, until a whole round kept the gear. Then the best few rows of that round's Batches went in two at a time, for gear that only gains with two changes at once (gloves with spell hit make a ring with crit better), and the pairs that topped the gear went into a small Batch again, with its own seed; when a pair won there too, the rounds went on. “Next best” is the best other item in that slot's last Batch: what you lose without it. An item with a random enchantment (“of the Owl”) went in once per enchantment; the one shown sims best.</p>
       ${res.failed && res.failed.length ? `<p class="hint">Couldn't be simmed: ${names(res.failed)}.</p>` : ''}
       ${res.missing && res.missing.length ? `<p class="hint">Not in WoWSims' database yet, so left out: ${names(res.missing)}.</p>` : ''}
       ${res.random && res.random.length ? `<p class="hint">Left out, because WoWSims doesn't know their random enchantments (“of the Owl”) yet: ${names(res.random)}.</p>` : ''}

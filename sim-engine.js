@@ -1275,12 +1275,33 @@
     const fB = await simulate(B);
     if (!(fB.avg > 0)) throw new Error(`WoWSims gives your gear 0 ${kind.toUpperCase()}. Check your WoWSims settings: rotation, talents and fight.`);
 
+    // Two changes at once. A round that keeps the set can still miss a better one that takes two changes together, each
+    // worse alone: gloves with spell hit make a ring with spell hit worth less, and so a ring with crit better, but the
+    // gloves' Batch has the old ring and the ring's Batch the old gloves. So when a round keeps the set, the best few rows
+    // of each of its Batches, two at a time from different Batches and slots, go into one more Batch. Out of a thousand
+    // pairs one can top the set by chance, so the ones that topped it go into a small Batch of their own, with its own
+    // seed: its top row in when it beats the set there by more than its paired error, and the rounds go on from there.
+    const NEAR = 3;
+    const changesOf = (S, keys) => Object.fromEntries(keys.map((k, n) => [n, k]).filter(([n, k]) => k !== S[n]));
+    const pairsOf = (S, near) => {
+      const out = [];
+      for (let i = 0; i < near.length; i++) {
+        for (let j = i + 1; j < near.length; j++) {
+          const a = near[i], b = near[j];
+          if (a.g === b.g || Object.keys(a.ch).some(n => n in b.ch)) continue; // one Batch's rows, or the same slot
+          out.push(apply(S, Object.assign({}, a.ch, b.ch)));
+        }
+      }
+      return fresh(S, out);
+    };
+
     // the Batches, round after round, each one's top row in when it sims higher than the set, until a round keeps the set
     let S = B.slice(), round = 0;
     const seenSets = new Set([S.join(',')]);
     for (;;) {
       round++;
       let changed = false;
+      const near = []; // this round's best rows that didn't beat the set, while it kept the set: as changes to it
       for (let g = 0; g < groups.length; g++) {
         check();
         const grp = groups[g], label = { round, batch: g + 1, of: groups.length, slots: grp.slots, set: grp.set || '' };
@@ -1294,6 +1315,24 @@
         if (r && r.rows.length && r.rows[0].avg > r.base) {
           S = r.rows[0].keys;
           changed = true;
+        } else if (r && !changed) {
+          for (const row of r.rows.slice(0, NEAR)) near.push({ g, ch: changesOf(S, row.keys) });
+        }
+      }
+      if (!changed) {
+        check();
+        const label = { round, batch: groups.length + 1, of: groups.length + 1, slots: [], set: '2' };
+        post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, label));
+        const r = await rank(S, pairsOf(S, near), label);
+        const top = r ? r.rows.filter(x => x.avg > r.base).map(x => x.keys) : [];
+        if (top.length) {
+          const again = Object.assign({}, label, { set: '2+' });
+          post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, again));
+          const c = await rank(S, top, again);
+          if (c && c.rows.length && c.rows[0].avg - c.base > (c.rows[0].err || 0)) {
+            S = c.rows[0].keys;
+            changed = true;
+          }
         }
       }
       if (!changed || round >= MAX_ROUNDS || seenSets.has(S.join(','))) break; // a set seen before: Batches going in a circle
