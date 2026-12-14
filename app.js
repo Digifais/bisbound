@@ -1183,8 +1183,11 @@
   // How BiSbound searches: 2 from v102, which adds every item in WoWSims' list that the character can use; 3 from v103,
   // which no longer pairs two rings or trinkets of one unique-equipped group (the Watchers' signets), and tries two
   // changes at once when a round keeps the set; 4 from v105, which gives each item the best enchant you can get for it,
-  // weighs every main hand and off hand against the two-handers, and checks close calls again
-  const BIS_SEARCH = 4;
+  // weighs every main hand and off hand against the two-handers, and checks close calls again; 5 from v110, which wears
+  // one crafted tier piece at most (Unique-Equipped: Artisan's Tier, WoWSims' limitCategory 708), in any slot
+  const BIS_SEARCH = 5;
+  // those 72 pieces, item level 60 (their item level 65 versions from Hyjal have no limit), for results from before v110
+  const artisanTier = id => (id >= 273884 && id <= 273951) || (id >= 276538 && id <= 276541);
   // The items a search chose from, as a short checksum, so a result found from other items says so
   const poolSig = pool => pool.map(p => p.id).sort((a, b) => a - b).join(',').split('')
     .reduce((h, ch) => Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261).toString(36);
@@ -1307,7 +1310,8 @@
     const slots = (list, f) => Array.from({ length: 17 }, (_, n) => { const x = Array.isArray(list) ? list[n] : null; return x && Number(x.id) ? f(x) : null; });
     const set = slots(m.set, x => Object.assign({ id: Number(x.id) }, Number(x.randomSuffix) ? { randomSuffix: Number(x.randomSuffix) } : {}, Number(x.enchant) ? { enchant: Number(x.enchant) } : {}));
     const runners = slots(m.runners, x => Object.assign({ id: Number(x.id), d: num(x.d), e: num(x.err) }, Number(x.rs) ? { rs: Number(x.rs) } : {}, x.two ? { two: true } : {}, x.held ? Object.assign({ held: true }, num(x.m) != null ? { m: num(x.m) } : {}) : {},
-      Number(x.with) ? { with: Number(x.with) } : {}, Number(x.with) && Number(x.withRs) ? { withRs: Number(x.withRs) } : {}));
+      Number(x.with) ? { with: Number(x.with) } : {}, Number(x.with) && Number(x.withRs) ? { withRs: Number(x.withRs) } : {},
+      Number(x.also) && Number.isInteger(x.alsoAt) && x.alsoAt >= 0 && x.alsoAt < 17 ? Object.assign({ also: Number(x.also), alsoAt: x.alsoAt }, Number(x.alsoRs) ? { alsoRs: Number(x.alsoRs) } : {}) : {}));
     const meta = {}, suffixes = {};
     for (const [id, v] of Object.entries(m.meta && typeof m.meta === 'object' ? m.meta : {}).slice(0, 80)) {
       if (Number(id) && Array.isArray(v)) meta[Number(id)] = [String(v[0] || '').slice(0, 80), ICON_NAME.test(v[1]) ? v[1] : '', Number.isInteger(v[2]) ? Math.max(0, Math.min(7, v[2])) : 4];
@@ -1518,10 +1522,14 @@
     const old = base[n] && !isMine(base[n]) ? bisItem(res, base[n].id, base[n].randomSuffix).name : '';
     const r = res.runners[n], M = res.metric === 'tps' ? 'TPS' : 'DPS';
     let next = '';
-    if (r && r.d != null) {
+    // (before v110 a crafted tier piece's next best in another slot was simmed with the set's own crafted piece too)
+    const old2 = r && (res.sv || 1) < 5 && artisanTier(r.id) && res.set.some((y, i) => i !== n && y && artisanTier(Number(y.id)));
+    if (r && r.d != null && !old2) {
       // (a held row: the bar its check set it, 1.645 to 2.33 paired errors for the best of up to five rows)
       const ri = bisItem(res, r.id, r.rs), m2 = r.held && r.m != null ? r.m : r.e != null ? Z95 * r.e : 0;
-      const extra = r.two ? ' (a two-hander)' : r.with ? ` with ${esc(bisItem(res, r.with, r.withRs).name)}` : '';
+      const extra = r.two ? ' (a two-hander)' : r.with ? ` with ${esc(bisItem(res, r.with, r.withRs).name)}`
+        // a crafted tier piece, with another slot's next best in place of the set's crafted piece: you can wear one
+        : r.also && res.set[r.alsoAt] ? ` with ${esc(bisItem(res, r.also, r.alsoRs).name)} in place of ${esc(bisItem(res, res.set[r.alsoAt].id, res.set[r.alsoAt].randomSuffix).name)} (you can wear one crafted tier piece)` : '';
       // within the margin, WoWSims' Batch shows the two as tied with each other
       // a row ahead that the search's own check didn't find surely ahead: your item stays, on a tie
       const by = r.held && r.d > 0 ? `<b class="same">about the same (${signed(r.d)} ±${fmtN(m2)} ${M}): in a check of its own it didn't beat this by its margin</b>`
@@ -1616,6 +1624,7 @@
       <p class="hint">Your buffs, consumables and talents count, as in WoWSims.${res.link ? ' Load this gear in the sim below and WoWSims\' Stats panel shows the same.' : ''}</p>
     </section>`;
   }
+  const artisans = res => res.set.filter(x => x && artisanTier(Number(x.id))).length;
   function bisResults(c, rec) {
     const res = readBis(c);
     if (!res || !Array.isArray(res.set)) return '';
@@ -1629,7 +1638,8 @@
     const outdated = [changed && `${esc(from)} changed`, stale && 'your WoWSims settings changed', moved && 'the item list changed',
       (!res.seed || (res.sv || 1) < 2) && 'BiSbound searches more items now',
       res.sv === 2 && 'it could pick two rings or trinkets you can wear only one of',
-      res.sv === 3 && 'BiSbound now gives each item the best enchant you can get for it, so one-handers and two-handers compare fairly'].filter(Boolean);
+      res.sv === 3 && 'BiSbound now gives each item the best enchant you can get for it, so one-handers and two-handers compare fairly',
+      (res.sv || 1) < 5 && artisans(res) >= 2 && `it has ${artisans(res)} crafted tier pieces you can wear only one of (Unique-Equipped: Artisan's Tier)`].filter(Boolean);
     const d = res.v != null && res.v0 != null ? res.v - res.v0 : null;
     const owned = ownedIds(c);
     const bare = res.base === 'export' ? 0 : base.slice(0, 15).filter(x => !x).length;

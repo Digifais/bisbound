@@ -1207,7 +1207,7 @@
     }
 
     // What can't be worn together: two rewards of one quest (questGroups), two of an item you get once, both hands' and
-    // a two-hander, two of one unique-equipped group.
+    // a two-hander, two of one unique-equipped group (in any slots).
     const choice = qg.of;
     // two of one item: not unique, and not a quest's reward (which you get once), or two you have
     const twice = id => {
@@ -1217,6 +1217,7 @@
       return !src.length || !src.every(x => x.quest) || base.filter(x => x && x.id === id).length >= 2;
     };
     const lc = k => (k && Number((itemOf(k) || {}).limitCategory)) || 0;
+    const lcTwice = keys => { const g = new Set(); return keys.some(k => lc(k) && (g.has(lc(k)) || !g.add(lc(k)))); };
     // the first two slots that can't be together, or null
     const clash = keys => {
       if (twoHand(keys[14]) && keys[15]) return [14, 15];
@@ -1230,9 +1231,17 @@
         if (q && picked.has(q) && iid(keys[picked.get(q)]) !== id) return [picked.get(q), n];
         if (q) picked.set(q, n);
       }
-      // and two rings or trinkets of one unique-equipped group (WoWSims' limitCategory: the Watchers' four Signets of
-      // Brilliance, Don Julio's and Don Rodrigo's Band), which WoWSims' own Batch won't pair either
-      for (const [a, b] of [[10, 11], [12, 13]]) if (lc(keys[a]) && lc(keys[a]) === lc(keys[b])) return [a, b];
+      // and two of one unique-equipped group (WoWSims' limitCategory), which the game lets you wear one of: two rings or
+      // trinkets (the Watchers' four Signets of Brilliance, Don Julio's and Don Rodrigo's Band), which WoWSims' own Batch
+      // won't pair either, or two crafted tier pieces (Artisan's Tier: Justice Gauntlets and Justice Spaulders, item
+      // level 60), in any slots, as WoWSims' gear picker won't
+      const group = new Map();
+      for (let n = 0; n < 17; n++) {
+        const g = lc(keys[n]);
+        if (!g) continue;
+        if (group.has(g)) return [group.get(g), n];
+        group.set(g, n);
+      }
       return null;
     };
     const valid = keys => !clash(keys);
@@ -1302,7 +1311,7 @@
     // the items' Batch they'd fill the rows it shows, and each hand has its best enchant before the hands are compared.
     const groups = [];
     for (const n of [...ONE_SLOT, 10, 11, 12, 13]) {
-      groups.push({ slots: [n], vars: [S => alts(S, n), S => sfxOf(S, n)], cands: async S => fresh(S, [...opts[n]].filter(other(S, n)).map(k => apply(S, { [n]: dress(n, k) }))) });
+      groups.push({ slots: [n], vars: [S => alts(S, n), S => sfxOf(S, n)], cands: async S => fresh(S, [...opts[n]].filter(other(S, n)).map(k => moveTo(S, n, dress(n, k)))) });
     }
     // Both hands: every two-hander, and every main hand with no off hand or with each off hand, each with its kind's
     // enchant, whatever you wield now. Past PAIRS_MAX pairs, the main hands alone first (with your off hand, or none),
@@ -1361,15 +1370,33 @@
     const tier = [...setPieces].filter(([, ps]) => new Set(ps.map(p => iid(p.k))).size >= 2 && new Set(ps.flatMap(p => p.at)).size >= 2).sort((a, b) => a[0] - b[0]);
     const setOf = k => (k && Number(itemOf(k).setId)) || 0;
     const lastRows = Array.from({ length: 17 }, () => new Map()); // a slot's items: their mean minus the set's, in its last Batch
+    // Slot n with item k. When another slot has one of k's unique-equipped group, which you can wear one of in any slot
+    // (a crafted tier piece, Artisan's Tier), that slot gets its best other item from its last Batch that can go with
+    // the rest, or your own there: so the piece can move to the slot where it gains most, which one change at a time
+    // can't do. Not a ring's or trinket's other slot: that slot's own Batch swaps it. Those items once per round, set
+    // and slot, so the same set gives the same Batch in a round (and the next best's Batches are the last round's).
+    const TWIN = { 10: 11, 11: 10, 12: 13, 13: 12 }, moveAlts = new Map();
+    const moveTo = (S, n, k) => {
+      const t = apply(S, { [n]: k }), g = lc(k), m = g ? t.findIndex((x, i) => i !== n && lc(x) === g) : -1;
+      if (m < 0 || TWIN[n] === m) return t;
+      const key = round + '|' + S.join(',') + '|' + m;
+      if (!moveAlts.has(key)) moveAlts.set(key, [...lastRows[m]].sort((a, b) => b[1] - a[1]).map(([x]) => dress(m, bare(x))).concat(B[m] ? [B[m]] : []));
+      for (const x of moveAlts.get(key)) {
+        const u = apply(t, { [m]: x });
+        if (valid(u)) return u;
+      }
+      return t; // can't be worn: fresh() leaves it out
+    };
     if (tier.length) {
       groups.push({
         slots: [], set: '*',
         cands: async (S, label) => {
+          // (a crafted tier piece where you wear another in another slot: with that slot's best other item, as moveTo)
           const solo = [], at = []; // a piece alone in a slot, and which set and slot that is
           for (const [sid, ps] of tier) for (const p of ps) for (const n of p.at) {
             if (S[n] && bare(S[n]) === p.k) continue;
-            const t = apply(S, { [n]: dress(n, p.k) });
-            if (valid(t)) { solo.push(t); at.push({ sid, n }); }
+            const t0 = apply(S, { [n]: dress(n, p.k) }), t = moveTo(S, n, t0[n]), m = t.findIndex((k, i) => k !== t0[i]);
+            if (valid(t)) { solo.push(t); at.push({ sid, n, mv: m >= 0 ? { m, k: t[m] } : null }); }
           }
           const worth = new Map(); // a set: its pieces, each with its slot and its mean minus the set's
           const r = solo.length ? await rank(S, solo, Object.assign({}, label, { set: 'pieces' }), { fixed: SET_N }) : null;
@@ -1379,28 +1406,50 @@
               const a = at[idx.get(row.keys.join(','))];
               if (!a) continue;
               if (!worth.has(a.sid)) worth.set(a.sid, []);
-              worth.get(a.sid).push({ n: a.n, k: row.keys[a.n], d: row.avg - r.base });
+              worth.get(a.sid).push({ n: a.n, k: row.keys[a.n], d: row.avg - r.base, mv: a.mv });
             }
           }
           const out = [];
           for (const [sid] of tier) {
-            const picks = [];
-            for (let n = 0; n < 17; n++) if (setOf(S[n]) === sid) picks.push({ n, k: S[n] });
-            const used = new Set(picks.map(x => x.n)), ids = new Set(picks.map(x => iid(x.k)));
-            for (const x of (worth.get(sid) || []).sort((a, b) => b.d - a.d || a.n - b.n)) {
-              if (used.has(x.n) || ids.has(iid(x.k)) || (x.n === 15 && picks.some(p => p.n === 14 && twoHand(p.k))) || (twoHand(x.k) && used.has(15))) continue;
-              picks.push(x);
-              used.add(x.n);
-              ids.add(iid(x.k));
+            // and never two of one unique-equipped group (crafted tier pieces, Artisan's Tier) in the set as it becomes:
+            // a crafted piece in the slot of yours, or with its other slot's item it was simmed with (its move, unless a
+            // piece before it took that slot), else that slot's next piece (Hyjal's), so each step can be worn. Twice:
+            // without the moves first, so a move can't keep the set's crafted piece out of your crafted piece's slot
+            // (fresh() drops the steps both give)
+            let picks;
+            for (const moves of [false, true]) {
+              picks = [];
+              for (let n = 0; n < 17; n++) if (setOf(S[n]) === sid) picks.push({ n, k: S[n] });
+              const used = new Set(picks.map(x => x.n)), ids = new Set(picks.map(x => iid(x.k)));
+              let cur = S.slice();
+              for (const x of (worth.get(sid) || []).sort((a, b) => b.d - a.d || a.n - b.n)) {
+                if ((x.mv && !moves) || used.has(x.n) || ids.has(iid(x.k)) || (x.n === 15 && picks.some(p => p.n === 14 && twoHand(p.k))) || (twoHand(x.k) && used.has(15))) continue;
+                const mv = x.mv && !used.has(x.mv.m) ? x.mv : null;
+                const t = mv ? apply(cur, { [mv.m]: mv.k, [x.n]: x.k }) : apply(cur, { [x.n]: x.k });
+                if ((lc(x.k) || mv) && lcTwice(t)) continue;
+                picks.push(Object.assign({}, x, { mv }));
+                used.add(x.n);
+                ids.add(iid(x.k));
+                cur = t;
+              }
+              for (let j = 2; j <= picks.length; j++) {
+                const ch = {};
+                for (const x of picks.slice(0, j)) {
+                  if (x.mv) ch[x.mv.m] = x.mv.k;
+                  if (x.k !== S[x.n]) ch[x.n] = x.k;
+                }
+                if (Object.keys(ch).length >= 2) out.push(apply(S, ch));
+              }
             }
-            for (let j = 2; j <= picks.length; j++) {
-              const ch = Object.fromEntries(picks.slice(0, j).filter(x => x.k !== S[x.n]).map(x => [x.n, x.k]));
-              if (Object.keys(ch).length >= 2) out.push(apply(S, ch));
-            }
-            const away = picks.filter(x => x.k === S[x.n]).map(x => {
-              const alt = [...lastRows[x.n]].filter(([k]) => setOf(k) !== sid).sort((a, b) => b[1] - a[1])[0];
-              return alt && { n: x.n, k: dress(x.n, bare(alt[0])), d: alt[1] };
-            }).filter(Boolean).sort((a, b) => b.d - a.d);
+            // (best first, and none of a unique-equipped group another slot of yours has, or an earlier one took: then
+            // that slot's next best, so each step can be worn)
+            const taken = new Set();
+            const away = picks.filter(x => x.k === S[x.n]).map(x => ({ n: x.n, alts: [...lastRows[x.n]].filter(([k]) => setOf(k) !== sid).sort((a, b) => b[1] - a[1]) }))
+              .filter(x => x.alts.length).sort((a, b) => b.alts[0][1] - a.alts[0][1]).map(x => {
+                const alt = x.alts.find(([k]) => !lc(k) || !(taken.has(lc(k)) || S.some((y, i) => i !== x.n && lc(y) === lc(k))));
+                if (alt && lc(alt[0])) taken.add(lc(alt[0]));
+                return alt && { n: x.n, k: dress(x.n, bare(alt[0])), d: alt[1] };
+              }).filter(Boolean).sort((a, b) => b.d - a.d);
             for (let j = 2; j <= away.length; j++) out.push(apply(S, Object.fromEntries(away.slice(0, j).map(x => [x.n, x.k]))));
           }
           return fresh(S, out);
@@ -1409,7 +1458,8 @@
     }
 
     // each Batch once per baseline, candidates and kind: the same gear sets give the same seed, and so the same ranking
-    const memo = new Map(), bad = new Set(), badSets = new Set(), failed = new Set();
+    // (simmed: items in a Batch that ran, which a later failed one doesn't blame)
+    const memo = new Map(), bad = new Set(), badSets = new Set(), failed = new Set(), simmed = new Set();
     // and the ones kept from earlier searches, as BiSbound sends them: { b: baseline, r: [[candidate, mean, paired error]], it: runs }
     const known = new Map();
     for (const [k, e] of Object.entries(m.known && typeof m.known === 'object' ? m.known : {})) {
@@ -1450,13 +1500,15 @@
           iterations += it;
           batches++;
           memo.set(id, { base, rows });
+          for (const t of [S, ...list]) for (const k of t) if (k) simmed.add(iid(k));
           return out({ base, rows });
         } catch (err) {
           if (!(err.lane > 0)) throw err;
-          // a candidate WoWSims can't sim leaves, and so do its new items: the Batch runs again without them
+          // a candidate WoWSims can't sim leaves, and so do its new items: the Batch runs again without them. Not one that
+          // simmed before (the other slot's item of a crafted piece's move, moveTo): that gear set leaves alone
           const t = list[err.lane - 1];
           badSets.add(t.join(','));
-          for (const k of t) if (k && !S.some(x => iid(x) === iid(k))) { bad.add(iid(k)); failed.add(iid(k)); }
+          for (const k of t) if (k && !S.some(x => iid(x) === iid(k)) && !simmed.has(iid(k))) { bad.add(iid(k)); failed.add(iid(k)); }
         }
       }
     }
@@ -1634,19 +1686,27 @@
       for (const n of grp.slots) {
         if (!S[n]) continue;
         // a row the search checked on its own counts with the check's numbers (an unbiased second look); an unchecked
-        // row above the set (the Batch's top rows are biased up) only when no row before it counts
+        // row above the set (the Batch's top rows are biased up) only when no row before it counts. A row that changes
+        // this slot alone first: one that also moves the set's crafted tier piece out of another slot (moveTo) only
+        // when the Batch shows none, and then with that change.
+        const alone = x => grp.slots.length > 1 || x.keys.every((k, i) => i === n || k === S[i]);
         let row = null, ck = null, best = -Infinity;
-        for (const x of r.rows) {
-          if (!(x.keys[n] && iid(x.keys[n]) !== iid(S[n]) && (n !== 15 || x.keys[14] === S[14]))) continue;
-          const c2 = checked.get(S.join(',') + '|' + x.keys.join(',')), raw = x.avg - r.base;
-          if (!c2 && raw > 0 && row) continue;
-          const d = c2 ? c2.d : raw;
-          if (d > best) { best = d; row = x; ck = c2 || null; }
+        for (const only of [true, false]) {
+          for (const x of r.rows) {
+            if (!(x.keys[n] && iid(x.keys[n]) !== iid(S[n]) && (n !== 15 || x.keys[14] === S[14])) || alone(x) !== only) continue;
+            const c2 = checked.get(S.join(',') + '|' + x.keys.join(',')), raw = x.avg - r.base;
+            if (!c2 && raw > 0 && row) continue;
+            const d = c2 ? c2.d : raw;
+            if (d > best) { best = d; row = x; ck = c2 || null; }
+          }
+          if (row) break;
         }
         if (!row) continue;
         // held: the check kept your item over it (it didn't clear its bar, m)
         runners[n] = Object.assign({ id: iid(row.keys[n]), rs: sfx(row.keys[n]), d: ck ? ck.d : row.avg - r.base, err: ck ? ck.err : row.err },
           ck && !ck.pass ? { held: true, m: ck.m } : {});
+        const at = alone(row) ? -1 : row.keys.findIndex((k, i) => i !== n && k !== S[i]);
+        if (at >= 0) Object.assign(runners[n], { alsoAt: at, also: iid(row.keys[at]), alsoRs: sfx(row.keys[at]) });
         if (n === 14 && twoHand(row.keys[14])) runners[n].two = true; // and nothing in the off hand
         else if (n === 14 && row.keys[15] && row.keys[15] !== S[15]) Object.assign(runners[n], { with: iid(row.keys[15]), withRs: sfx(row.keys[15]) });
       }
@@ -1691,7 +1751,7 @@
     set.forEach(x => x && note(x.id, x.randomSuffix));
     base.forEach(x => x && note(x.id, x.randomSuffix));
     const enchants = { set: set.map(encName), base: base.map(encName) };
-    runners.forEach(r => r && (note(r.id, r.rs), note(r.with, r.withRs)));
+    runners.forEach(r => r && (note(r.id, r.rs), note(r.with, r.withRs), note(r.also, r.alsoRs)));
     [...needs.map(x => x[0]), ...cleared].forEach(id => note(id));
     post({
       op: 'result', job, set, twoHand: twoHand(S[14]), runners, meta, suffixes, enchants, v0: fB.avg, v: fS.avg, err: paired(fB.all, fS.all),
