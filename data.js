@@ -215,7 +215,8 @@ const SIM_SPEC = {
 };
 // WoWSims pages that only plan gear: WoWSims doesn't simulate healing yet, so the Sim tab can't find best gear for these
 const SIM_PLANNER = new Set(['paladin/holy', 'priest/healer', 'shaman/restoration', 'druid/restoration']);
-// What each class can wear and wield, for the Sim tab's best raid gear, in WoWSims' numbers (proto/common.proto).
+// What each class can wear and wield, for the Sim tab's best raid gear, in WoWSims' numbers (proto/common.proto). As in
+// WoW Forever, whose guides give rogues axes and druids polearms.
 // armor: the heaviest ArmorType (1 cloth, 2 leather, 3 mail, 4 plate). weapons: WeaponType (1 axe, 2 dagger, 3 fist,
 // 4 mace, 5 held in the off hand, 6 polearm, 7 shield, 8 staff, 9 sword); 'two:N' is the two-handed kind of an axe, mace
 // or sword. ranged: RangedWeaponType (1 bow, 2 crossbow, 3 gun, 4 thrown, 5 wand, 6 idol, 7 libram, 8 totem).
@@ -223,12 +224,12 @@ const SIM_GEAR = {
   warrior: { armor: 4, weapons: [1, 2, 3, 4, 6, 7, 8, 9, 'two:1', 'two:4', 'two:9'], ranged: [1, 2, 3, 4] },
   paladin: { armor: 4, weapons: [1, 4, 5, 6, 7, 9, 'two:1', 'two:4', 'two:9'], ranged: [7] },
   hunter: { armor: 3, weapons: [1, 2, 3, 6, 8, 9, 'two:1', 'two:9'], ranged: [1, 2, 3, 4] },
-  rogue: { armor: 2, weapons: [2, 3, 4, 9], ranged: [1, 2, 3, 4] },
+  rogue: { armor: 2, weapons: [1, 2, 3, 4, 9], ranged: [1, 2, 3, 4] },
   priest: { armor: 1, weapons: [2, 4, 5, 8], ranged: [5] },
   shaman: { armor: 3, weapons: [1, 2, 3, 4, 5, 7, 8, 'two:1', 'two:4'], ranged: [8] },
   mage: { armor: 1, weapons: [2, 5, 8, 9], ranged: [5] },
   warlock: { armor: 1, weapons: [2, 5, 8, 9], ranged: [5] },
-  druid: { armor: 2, weapons: [2, 3, 4, 5, 8, 'two:4'], ranged: [6] },
+  druid: { armor: 2, weapons: [2, 3, 4, 5, 6, 8, 'two:4'], ranged: [6] },
 };
 // The stats WoWSims' character sheet shows for each sim (displayStats in ui/specs/*/*/spec.ts, as of December 2026): the
 // Stat numbers, then the PseudoStat numbers (proto/common.proto). The Sim tab shows the best gear's stats with these.

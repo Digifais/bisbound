@@ -1010,7 +1010,7 @@
       || (mine.kind === 'worn' && mine.sig !== JSON.stringify(wornSlots(C))));
     const what = !mine ? 'Loading your gear into WoWSims…'
       : mine.kind === 'goal' ? `Showing your <b>BiS goal</b>: the best item you can get in each slot under your rules, with the guide's enchants.`
-      : mine.kind === 'bis' ? `Showing <b>your best raid gear</b>, as BiSbound's sim found it${mine.at ? ` ${ago(mine.at)}` : ''}, with your enchants where they fit and the guide's elsewhere.`
+      : mine.kind === 'bis' ? `Showing <b>your best raid gear</b>, as BiSbound's sim found it${mine.at ? ` ${ago(mine.at)}` : ''}, ${((readBis(C) || {}).sv || 0) >= 4 ? 'each item with the enchant that sims best on it' : "with your enchants where they fit and the guide's elsewhere"}.`
       : mine.kind === 'worn' ? `Showing <b>what you wear in the game</b> (${mine.filled} of 17 slots, from Battle.net${C.worn.at ? ` ${ago(C.worn.at)}` : ''}), with its enchants.`
       : `Showing <b>the gear you have</b> (${mine.filled} of ${activeSlots(C).reduce((n, s) => n + s.cap, 0)} slots), with the enchants you ticked under Raid Prep.`;
     return `<div class="simbar">
@@ -1104,7 +1104,7 @@
       if (kept[k]) kept[k][0] = Date.now(); // saved with the next one
       return;
     }
-    if (typeof e !== 'object' || !fin(e.b) || !Number.isInteger(e.it) || e.it < 0 || !Array.isArray(e.r) || e.r.length > 100
+    if (typeof e !== 'object' || !fin(e.b) || !Number.isInteger(e.it) || e.it < 0 || !Array.isArray(e.r) || e.r.length > 400
       || !e.r.every(x => Array.isArray(x) && Number.isInteger(x[0]) && x[0] >= 0 && fin(x[1]) && fin(x[2]))) return;
     kept[k] = [Date.now(), { b: e.b, r: e.r.map(x => [x[0], x[1], x[2]]), it: e.it }];
     bisKeepSave();
@@ -1158,11 +1158,11 @@
     if (e.t === 14) return g.ranged.includes(e.rw);
     return false;
   }
-  // The raid drops the character can use
+  // The raid drops the character can use: of the raids ticked, and the ones no raid is known for yet
   function raidPool(c, raids) {
     if (!SIM_GEAR[c.cls]) return [];
     const every = !raids || LOOT.raids.every(r => raids.includes(r.key));
-    return LOOT.items.filter(e => (every || raids.includes(e.r)) && canUse(e, c));
+    return LOOT.items.filter(e => (every || !e.r || raids.includes(e.r)) && canUse(e, c));
   }
   // The guide's whole pre-raid list for the spec, for the character's faction. The character's rules (Settings) don't
   // narrow it: the sim weighs every item, PvP and crafted ones too.
@@ -1170,30 +1170,26 @@
     const sp = SPECS[specKey(c)], fac = factionOf(c);
     return (sp ? sp.items : []).filter(i => !i.fac || i.fac === fac);
   }
+  // The raid drops, and the guide's pre-raid list with each item's faction there: the engine goes by WoWSims' sources
+  // first (the mage guides have the Alliance's Cleansed Vilebranch Icon as Horde's)
   function bisPool(c, rec) {
-    const out = new Map();
+    const out = new Map(), sp = SPECS[specKey(c)];
     for (const e of raidPool(c, rec && rec.raids)) out.set(e.id, { id: e.id, from: 'raid' });
-    for (const i of prePool(c)) out.set(i.id, Object.assign(out.get(i.id) || { id: i.id, from: 'pre' }, { slot: i.slot }));
+    // (a faction's quest, vendor, reputation or PvP reward: not a drop anyone can get, which a guide's name rule can tag)
+    const bound = i => i.fac && ['quest', 'vendor', 'rep', 'pvp'].includes(i.src && i.src.k);
+    for (const i of sp ? sp.items : []) out.set(i.id, Object.assign(out.get(i.id) || { id: i.id, from: 'pre' }, { slot: i.slot }, bound(i) ? { fac: i.fac } : {}));
     return [...out.values()];
   }
   // How BiSbound searches: 2 from v102, which adds every item in WoWSims' list that the character can use; 3 from v103,
   // which no longer pairs two rings or trinkets of one unique-equipped group (the Watchers' signets), and tries two
-  // changes at once when a round keeps the set
-  const BIS_SEARCH = 3;
+  // changes at once when a round keeps the set; 4 from v105, which gives each item the best enchant you can get for it,
+  // weighs every main hand and off hand against the two-handers, and checks close calls again
+  const BIS_SEARCH = 4;
   // The items a search chose from, as a short checksum, so a result found from other items says so
   const poolSig = pool => pool.map(p => p.id).sort((a, b) => a - b).join(',').split('')
     .reduce((h, ch) => Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261).toString(36);
   // A result from before BiSbound v86 has no checksum; its search left out what the character's rules hide
   const ruledOut = c => prePool(c).some(i => isExcluded({ cat: CAT_OF[i.src.k] || null }, c));
-  // The guide's enchants, by WoWSims slot: an item gets yours where it fits, else these
-  function bisEnchants(c) {
-    const out = {};
-    for (const e of enchantList(c)) {
-      const eff = SIM_ENCHANTS[`${e.type}:${e.id}`];
-      if (eff) for (const n of SIM_SLOT[e.key] || []) (out[n] ||= []).push(eff);
-    }
-    return out;
-  }
   // The gear the set starts from, in WoWSims' 17 slots
   function bisBase(c, base, rec) {
     if (base === 'export') {
@@ -1289,10 +1285,11 @@
     }
     if (!BIS || BIS.job !== job || !engine) return; // cancelled meanwhile
     engine.frame.contentWindow.postMessage({
-      bb: 'bisbound', op: 'bis', job, settings: r.s, gear, pool, enchants: bisEnchants(c), race: SIM_RACE[c.race] || 0,
+      bb: 'bisbound', op: 'bis', job, settings: r.s, gear, pool, race: SIM_RACE[c.race] || 0,
       // the engine adds every other item WoWSims has that the character can use, but not the drops of raids left out
-      use: { cls: SIM_CLASS[c.cls], armor: SIM_GEAR[c.cls].armor, weapons: SIM_GEAR[c.cls].weapons, ranged: SIM_GEAR[c.cls].ranged, physical: isPhysical(c) },
-      skip: rec.raids ? LOOT.items.filter(e => !rec.raids.includes(e.r)).map(e => e.id) : [],
+      use: { cls: SIM_CLASS[c.cls], armor: SIM_GEAR[c.cls].armor, weapons: SIM_GEAR[c.cls].weapons, ranged: SIM_GEAR[c.cls].ranged, physical: isPhysical(c), dual: !!CLASSES[c.cls].dual },
+      extra: [...ITEM_SRC.keys()], // every guide's items, of every spec: below rare too
+      skip: rec.raids ? LOOT.items.filter(e => e.r && !rec.raids.includes(e.r)).map(e => e.id) : [],
       skipZones: rec.raids ? LOOT.raids.filter(r => !rec.raids.includes(r.key)).map(r => r.zone).filter(Boolean) : [],
       faction: factionOf(c) === 'A' ? 1 : 2, // WoWSims' Faction (proto/common.proto)
       metric, target: opts.pct, cores: opts.cores, known: Object.fromEntries(Object.entries(bisKeep()).map(([k, v]) => [k, v[1]])),
@@ -1309,7 +1306,7 @@
     const ids = list => (Array.isArray(list) ? list : []).map(Number).filter(Boolean).slice(0, 100);
     const slots = (list, f) => Array.from({ length: 17 }, (_, n) => { const x = Array.isArray(list) ? list[n] : null; return x && Number(x.id) ? f(x) : null; });
     const set = slots(m.set, x => Object.assign({ id: Number(x.id) }, Number(x.randomSuffix) ? { randomSuffix: Number(x.randomSuffix) } : {}, Number(x.enchant) ? { enchant: Number(x.enchant) } : {}));
-    const runners = slots(m.runners, x => Object.assign({ id: Number(x.id), d: num(x.d), e: num(x.err) }, Number(x.rs) ? { rs: Number(x.rs) } : {}, x.two ? { two: true } : {},
+    const runners = slots(m.runners, x => Object.assign({ id: Number(x.id), d: num(x.d), e: num(x.err) }, Number(x.rs) ? { rs: Number(x.rs) } : {}, x.two ? { two: true } : {}, x.held ? Object.assign({ held: true }, num(x.m) != null ? { m: num(x.m) } : {}) : {},
       Number(x.with) ? { with: Number(x.with) } : {}, Number(x.with) && Number(x.withRs) ? { withRs: Number(x.withRs) } : {}));
     const meta = {}, suffixes = {};
     for (const [id, v] of Object.entries(m.meta && typeof m.meta === 'object' ? m.meta : {}).slice(0, 80)) {
@@ -1322,11 +1319,20 @@
     for (const [id, v] of Object.entries(m.sources && typeof m.sources === 'object' ? m.sources : {}).slice(0, 80)) {
       if (Number(id) && typeof v === 'string') sources[Number(id)] = v.slice(0, 100);
     }
+    // each slot's enchant's name and spell ("Enchant 2H Weapon - Spellblasting"), in the set and in your gear
+    const encs = a => Array.from({ length: 17 }, (_, n) => {
+      const v = Array.isArray(a) ? a[n] : null;
+      return Array.isArray(v) && typeof v[0] === 'string' ? [v[0].slice(0, 80), Number.isInteger(v[1]) && v[1] > 0 ? v[1] : 0, Number.isInteger(v[2]) ? v[2] : 0] : null;
+    });
+    const enchants = m.enchants && typeof m.enchants === 'object' ? { set: encs(m.enchants.set), base: encs(m.enchants.base) } : {};
+    const needs = (Array.isArray(m.needs) ? m.needs : []).slice(0, 20) // left out for a profession: [item, its name]
+      .filter(x => Array.isArray(x) && Number(x[0]) && typeof x[1] === 'string').map(x => [Number(x[0]), x[1].slice(0, 20)]);
     const nums = a => (Array.isArray(a) ? a.slice(0, 64).map(x => num(x) || 0) : []);
     const st = x => ({ s: nums(x && x.s), p: nums(x && x.p) });
     const res = {
       at: Date.now(), base: r.base, sig: r.sig, setAt: r.setAt, metric: r.metric,
-      v0: num(m.v0), v: num(m.v), e: num(m.err), set, two: !!m.twoHand, runners, meta, suffixes, sources, n: r.n, pool: r.pool,
+      v0: num(m.v0), v: num(m.v), e: num(m.err), set, two: !!m.twoHand, runners, meta, suffixes, sources, enchants, n: r.n, pool: r.pool,
+      converged: m.converged !== false, needs, cleared: ids(m.cleared),
       size: num(m.poolSize), sv: BIS_SEARCH, // the items it chose from, WoWSims' own ones too; and how BiSbound searched
       // how WoWSims found it: its Batches, and its Simulate's seed and precision for the two numbers
       rounds: num(m.rounds), batches: num(m.batches), runs: num(m.iterations), seed: num(m.seed), target: num(m.target),
@@ -1345,7 +1351,10 @@
     const s = Math.round((Date.now() - r.t0) / 1000), took = ` · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
     if (r.stage === 'base') return `Simming your gear, as WoWSims' Simulate does${took}`;
     if (r.stage === 'batch') {
-      const what = r.set === '*' ? "the tier sets' pieces together" : r.set === '2' ? 'two changes at once' : r.set === '2+' ? 'the best pairs again, with their own seed' : r.set ? `the ${r.set} pieces together` : (r.slots || []).map(n => simSlotName(C, n)).join(' and ');
+      const what = { '*': "the tier sets' pieces together", pieces: 'each tier set piece alone', '2': 'two changes at once', ench: "the enchants of the weapons you don't wield",
+        vars: `${(r.slots || []).map(n => simSlotName(C, n)).join(' and ')}: your item's other enchants`,
+        sfx: `${(r.slots || []).map(n => simSlotName(C, n)).join(' and ')}: your item's other random enchantments`,
+        main: 'the main hands alone', off: 'the off hands alone', check: 'the closest rows again, with their own seed' }[r.set] || (r.slots || []).map(n => simSlotName(C, n)).join(' and ');
       return `WoWSims Batch ${r.batch} of ${r.of}${r.round > 1 ? `, round ${r.round}` : ''}: ${what}${r.sets ? `, ${plural(r.sets, 'gear set')}` : ''}${took}`;
     }
     if (r.stage === 'final') return `Simming the set and its stats${took}`;
@@ -1445,7 +1454,7 @@
         ${HW_CORES > 1 ? `<label>CPU cores <select data-bis="cores"${dis}><option value="0">Automatic (${AUTO_CORES} of ${HW_CORES})</option>${Array.from({ length: HW_CORES }, (_, i) => i + 1)
           .map(k => `<option value="${k}"${k === opts.cores ? ' selected' : ''}>${k}</option>`).join('')}</select></label>` : ''}
       </div>
-      <p class="hint">Precision is WoWSims' Target ± for each Batch: ±0.1% is WoWSims' own${bisMetric(c) === 'tps' ? '' : " and gives the rows of wowsims.com's Batch tab"}. Further right is faster but rougher: at ±1%, items less than about 1% apart can come out in either order. The two ${bisMetric(c) === 'tps' ? 'TPS' : 'DPS'} numbers of the result stay at ±0.1%.${HW_CORES > 1 ? ' Fewer cores leave more of this computer for the rest, like WoW.' : ''} Both stay in this browser.</p>
+      <p class="hint">Precision is WoWSims' Target ± for each Batch: ±0.1% is WoWSims' own${bisMetric(c) === 'tps' ? '' : " and gives the rows of wowsims.com's Batch tab"}. Further right is faster but rougher: at ±1%, items less than about 1% apart can come out in either order. A close call is checked again at 5,000 runs per gear set, whatever the precision. The two ${bisMetric(c) === 'tps' ? 'TPS' : 'DPS'} numbers of the result stay at ±0.1%.${HW_CORES > 1 ? ' Fewer cores leave more of this computer for the rest, like WoW.' : ''} Both stay in this browser.</p>
       ${running ? '' : `<div class="rankopts">
         <button class="btn" data-act="bisrun"${other || !n ? ' disabled' : ''}>${readBis(c) ? 'Find it again' : 'Find my best gear'}</button>
         <span class="hint">${plural(n, 'item')} from the raids and the guide's list, and the rest of WoWSims' items you can use. Takes several minutes the first time: BiSbound keeps what it simmed, so the next search only sims what changed.</span>
@@ -1503,25 +1512,47 @@
   function bisSlot(c, res, n, base, owned) {
     const x = res.set[n], label = `<span class="dlabel">${esc(simSlotName(c, n))}</span>`;
     if (!x) return `<div class="bslot">${label}<span class="dname none">${n === 15 && res.two ? 'Empty: the main hand is two-handed' : 'Empty'}</span></div>`;
-    const it = bisItem(res, x.id, x.randomSuffix), own = base.some(b => b && b.id === x.id);
-    const old = base[n] && base[n].id !== x.id ? bisItem(res, base[n].id, base[n].randomSuffix).name : '';
+    // an item of yours: the same item in the same random enchantment ("of the Owl")
+    const rs = b => (b && b.randomSuffix) || 0, isMine = b => b && b.id === x.id && rs(b) === rs(x);
+    const it = bisItem(res, x.id, x.randomSuffix), own = base.some(isMine);
+    const old = base[n] && !isMine(base[n]) ? bisItem(res, base[n].id, base[n].randomSuffix).name : '';
     const r = res.runners[n], M = res.metric === 'tps' ? 'TPS' : 'DPS';
     let next = '';
     if (r && r.d != null) {
-      const ri = bisItem(res, r.id, r.rs), m2 = r.e != null ? Z95 * r.e : 0;
+      // (a held row: the bar its check set it, 1.645 to 2.33 paired errors for the best of up to five rows)
+      const ri = bisItem(res, r.id, r.rs), m2 = r.held && r.m != null ? r.m : r.e != null ? Z95 * r.e : 0;
       const extra = r.two ? ' (a two-hander)' : r.with ? ` with ${esc(bisItem(res, r.with, r.withRs).name)}` : '';
       // within the margin, WoWSims' Batch shows the two as tied with each other
-      const by = Math.abs(r.d) < 0.05 ? `<b class="same">the same in the sim</b>`
+      // a row ahead that the search's own check didn't find surely ahead: your item stays, on a tie
+      const by = r.held && r.d > 0 ? `<b class="same">about the same (${signed(r.d)} ±${fmtN(m2)} ${M}): in a check of its own it didn't beat this by its margin</b>`
+        : Math.abs(r.d) < 0.05 ? `<b class="same">the same in the sim</b>`
         : Math.abs(r.d) <= m2 ? `<b class="same">about the same (${signed(r.d)} ±${fmtN(m2)} ${M})</b>` : `<b class="${r.d > 0 ? 'up' : 'down'}">${signed(r.d)} ${M}</b>`;
       next = `<div class="bnext">Next best: <a class="q${ri.q}" href="${ri.href}" target="_blank" rel="noopener">${esc(ri.name)}</a>${extra}, ${by}</div>`;
     }
-    const have = own ? '<span class="chip have">In your gear</span>' : owned.has(x.id) ? '<span class="chip have">You have it</span>' : '';
+    // (not when yours is known to be another random enchantment)
+    const have = own ? '<span class="chip have">In your gear</span>'
+      : owned.has(x.id) && !(x.randomSuffix && base.some(b => b && b.id === x.id && b.randomSuffix && b.randomSuffix !== x.randomSuffix)) ? '<span class="chip have">You have it</span>' : '';
+    // its enchant, the best the search found for it; and on an item of yours (in this slot first), the one the search
+    // simmed it with: none where WoWSims doesn't know yours, or for a ring's without Enchanting in your settings
+    const E = res.enchants || {}, named = Array.isArray(E.set) && Array.isArray(E.base); // results from v105 on
+    // (not a copy of yours the set keeps where it is, with its enchant: a second copy here isn't in its place)
+    const kept = i => i !== n && res.set[i] && base[i] && res.set[i].id === base[i].id && rs(res.set[i]) === rs(base[i]);
+    const atOf = f => (f(base[n]) ? n : base.findIndex((b, i) => f(b) && !kept(i)));
+    const at = atOf(isMine) >= 0 ? atOf(isMine) : atOf(b => b && b.id === x.id), mine = at >= 0 ? base[at] : null;
+    const en = x.enchant ? (named && E.set[n] && E.set[n][2] === x.enchant ? E.set[n] : [`Enchant #${x.enchant}`, 0, x.enchant]) : null;
+    const sim = named && mine ? E.base[at] : null, simE = sim ? sim[2] : 0;
+    const enName = e => (e[1] ? `<a href="${WOWHEAD}/spell=${e[1]}" target="_blank" rel="noopener">${esc(e[0])}</a>` : esc(e[0]));
+    // yours first, where the search simmed your item without it (WoWSims doesn't know it): it was never compared
+    const chip = !mine ? '' : mine.enchant && !simE ? `<span class="chip">${n === 10 || n === 11 ? "yours isn't simmed: WoWSims has no ring enchants for you" : "WoWSims doesn't know yours: simmed without it"}</span>`
+      : (x.enchant || 0) !== simE ? `<span class="chip">${sim ? `in place of ${esc(sim[0])}` : 'new enchant'}</span>` : '';
+    const enLine = named && (en || chip) ? `<div class="isrc">${en ? `<span>${enName(en)}</span>` : '<span>No enchant</span>'}${chip}</div>` : '';
     return `<div class="bslot">
       <span class="slot q${it.q}"><img src="${ICON(it.icon)}" alt="" loading="lazy"></span>
       <div class="btext">
         ${label}
         <div class="ititle"><a class="iname q${it.q}" href="${it.href}" target="_blank" rel="noopener">${esc(it.name)}</a>${have}</div>
         <div class="isrc">${bisFrom(c, x.id, own, res)}${x.randomSuffix && !own ? '<span>Random enchantment: this one sims best</span>' : ''}${old ? `<span>in place of ${esc(old)}</span>` : ''}</div>
+        ${enLine}
         ${next}
       </div>
     </div>`;
@@ -1597,24 +1628,30 @@
     // why the result no longer holds, as one sentence
     const outdated = [changed && `${esc(from)} changed`, stale && 'your WoWSims settings changed', moved && 'the item list changed',
       (!res.seed || (res.sv || 1) < 2) && 'BiSbound searches more items now',
-      res.sv === 2 && 'it could pick two rings or trinkets you can wear only one of'].filter(Boolean);
+      res.sv === 2 && 'it could pick two rings or trinkets you can wear only one of',
+      res.sv === 3 && 'BiSbound now gives each item the best enchant you can get for it, so one-handers and two-handers compare fairly'].filter(Boolean);
     const d = res.v != null && res.v0 != null ? res.v - res.v0 : null;
     const owned = ownedIds(c);
     const bare = res.base === 'export' ? 0 : base.slice(0, 15).filter(x => !x).length;
     const names = list => list.slice(0, 6).map(id => esc(bisItem(res, id).name)).join(', ') + (list.length > 6 ? ` and ${list.length - 6} more` : '');
-    const same = res.set.every((x, n) => (x ? x.id : 0) === (base[n] ? base[n].id : 0));
+    const same = res.set.every((x, n) => (x ? `${x.id}:${x.randomSuffix || 0}` : 0) === (base[n] ? `${base[n].id}:${base[n].randomSuffix || 0}` : 0));
+    const named = res.enchants && Array.isArray(res.enchants.base);
+    const sameEnch = same && res.set.every((x, n) => (x ? x.enchant || 0 : 0) === (named ? ((res.enchants.base[n] || [])[2] || 0) : base[n] ? base[n].enchant || 0 : 0));
     return `<div class="rankres">
       <p class="rank-sum"><b class="bis-v">${res.v != null ? fmtN(res.v) : '?'} ${M}</b>${d != null ? ` <span class="${d > 0 ? 'up' : 'same'}">${signed(d)}${res.v0 ? ` (${d >= 0 ? '+' : '−'}${Math.abs((100 * d) / res.v0).toFixed(1)}%)` : ''}</span> over ${esc(from)} (${fmtN(res.v0)} ${M}${res.e != null ? `, ±${fmtN(Z95 * res.e)}` : ''})` : ''}.
         Found ${ago(res.at)}${res.size ? ` among ${Number(res.size).toLocaleString('en')} items` : ''}${res.batches ? ` with ${res.batches} WoWSims ${res.batches === 1 ? 'Batch' : 'Batches'} at ±${res.bpct || 0.1}% in ${plural(res.rounds || 1, 'round')} (${Number(res.runs || 0).toLocaleString('en')} runs)` : ''}.${outdated.length ? ` <b class="warn">This result is out of date: ${outdated.length > 1 ? `${outdated.slice(0, -1).join(', ')} and ${outdated[outdated.length - 1]}` : outdated[0]}. Find it again.</b>` : ''}</p>
       ${res.seed ? `<p class="hint">Both ${M} numbers are WoWSims' Simulate, at its standard precision (±${res.target || 0.1}%) with RNG seed <b>${res.seed}</b>. To see them in WoWSims: load this gear in the sim below${res.link ? `, which brings the settings it was simmed with (the ones you exported to BiSbound, with ${esc((RACES[c.race] || {}).name || 'your race')} as the race)` : ''}, enter ${res.seed} under ⚙ → Fixed RNG seed, and click Simulate. ${res.link ? 'It' : `With the settings you exported to BiSbound, and ${esc((RACES[c.race] || {}).name || 'your race')} as the race, it`} shows the same ${res.v != null ? res.v.toFixed(2) : '?'} ${M}${res.v0 != null ? ` (and ${res.v0.toFixed(2)} for ${esc(from)})` : ''}. Set the seed back to 0 afterwards, WoWSims' usual new seed per click.</p>` : ''}
-      ${same ? `<p class="hint">Nothing from the raids or the pre-raid list beats ${esc(from)}.</p>` : ''}
+      ${same ? `<p class="hint">Nothing from the raids, the pre-raid list or WoWSims' items beats ${esc(from)}${sameEnch ? '' : ': only the enchants change'}.</p>` : ''}
+      ${res.converged === false ? `<p class="warn">The search stopped after ${plural(res.rounds || 0, 'round')} before a round kept the gear, so a slot may still have a better item. A search at another precision can settle it.</p>` : ''}
       ${bare >= 3 ? `<p class="warn">${plural(bare, 'slot')} of ${esc(from)} ${bare === 1 ? 'is' : 'are'} empty, so anything for ${bare === 1 ? 'it' : 'them'} looks like a big gain. Tick your gear on the Character tab, or start from the gear in your WoWSims settings.</p>` : ''}
       <div class="row"><button class="btn" data-act="bisload">Load this gear in the sim below</button></div>
       <div class="bisgrid">
         <div class="bisdoll">${BIS_COLS.map(col => `<div class="col">${col.map(n => bisSlot(c, res, n, base, owned)).join('')}</div>`).join('')}</div>
         ${bisStats(c, res)}
       </div>
-      <p class="hint">Each slot's items went into a WoWSims Batch against the rest of this gear (both hands together, and each tier set on 2, 3 or more of its slots together), round after round, until a whole round kept the gear. Then the best few rows of that round's Batches went in two at a time, for gear that only gains with two changes at once (gloves with spell hit make a ring with crit better), and the pairs that topped the gear went into a small Batch again, with its own seed; when a pair won there too, the rounds went on. “Next best” is the best other item in that slot's last Batch: what you lose without it. An item with a random enchantment (“of the Owl”) went in once per enchantment; the one shown sims best.</p>
+      <p class="hint">Each item gets the enchant that sims best on it, from every enchant you can get now: first each kind of weapon you don't wield got its best, in one WoWSims run, so a staff, a one-hander and an off hand each have their own. Then, round after round until a whole round kept the gear, each slot's item went into a small run in each of its other enchants and random enchantments, and each slot's other items into a WoWSims Batch against the rest of this gear: both hands together (every two-hander, and the best main hands with the best off hands), and each tier set's pieces on 2, 3 or more of its slots together. A row that beat the gear by only a little went into a small Batch of its own again, with its own seed, and only one that won there by more than its margin went in, so on a tie your item stays. When a round kept the gear, the best few rows of its Batches went in two at a time, for gear that only gains with two changes at once (gloves with spell hit make a ring with crit better). “Next best” is the best other item in that slot's last Batch, or in its check where it had one: what you lose without it. An item with a random enchantment (“of the Owl”) went in once per enchantment; the one shown sims best.</p>
+      ${res.needs && res.needs.length ? `<p class="hint">Left out, because your WoWSims settings don't have the profession: ${res.needs.slice(0, 6).map(([id, p]) => `${esc(bisItem(res, id).name)}${p ? ` (${esc(p)})` : ''}`).join(', ')}. Set your professions in WoWSims and export again if you have it.</p>` : ''}
+      ${res.cleared && res.cleared.length ? `<p class="hint">${esc(from)} has items you can't wear together, so the search started without ${names(res.cleared)}.</p>` : ''}
       ${res.failed && res.failed.length ? `<p class="hint">Couldn't be simmed: ${names(res.failed)}.</p>` : ''}
       ${res.missing && res.missing.length ? `<p class="hint">Not in WoWSims' database yet, so left out: ${names(res.missing)}.</p>` : ''}
       ${res.random && res.random.length ? `<p class="hint">Left out, because WoWSims doesn't know their random enchantments (“of the Owl”) yet: ${names(res.random)}.</p>` : ''}

@@ -48,7 +48,7 @@
   // the gear sets. BiSbound keeps each one in the browser under a key made of all of that, so a search that comes to a
   // Batch it ran before (the same search again, one after Cancel, or after a change elsewhere) takes that result as it
   // was. KEY_V changes when BiSbound changes how a Batch runs in a way the key doesn't see.
-  const KEY_V = 'batch1';
+  const KEY_V = 'batch2';
   const READ_ERROR = "WoWSims couldn't read the request. Export your settings from WoWSims again and paste them here; if that doesn't help, WoWSims has changed and BiSbound needs an update.";
   const STOPPED = 'The WoWSims engine stopped. Reload the page to try again.';
 
@@ -857,53 +857,71 @@
   // lanes leave and when it's done (runConcurrentBulkSim in ui/sim/wasm/bulk_sim/index.ts, on runLanes). gears: the
   // baseline, then the candidates, as 17 slots.
   // known: the Batches kept from earlier searches, by key. A Batch in it isn't run: it comes back as { hit }.
-  async function batch(job, s, player, gears, kind, onRound, known, pct = TARGET_PCT) {
+  // opt.top: how many rows it shows, WoWSims' 5 without it. opt.fixed: no ranking, but every lane runs that many
+  // iterations at the run's seeds, and each one's mean and paired error come back as a row: for a few gear sets measured
+  // closely, or many measured roughly, where WoWSims' ranking would settle more rows with each other than is needed.
+  async function batch(job, s, player, gears, kind, onRound, known, pct = TARGET_PCT, opt = {}) {
     const specs = gears.map(equipment), json = specs.map(g => JSON.stringify(g));
-    // wowsims.com's seed for a Batch of gear sets it's given: its content, hashed (sim.ts, runBulkSim)
-    const seed = seedOf(hashString(hashString(json[0]) + hashString('{}') + hashString(json.slice(1).join(','))));
+    const fixed = Number.isInteger(opt.fixed) && opt.fixed > 0 ? Math.ceil(opt.fixed / BLOCK) * BLOCK : 0;
+    const top = !fixed && Number.isInteger(opt.top) && opt.top > 0 ? opt.top : 0;
+    // wowsims.com's seed for a Batch of gear sets it's given: its content, hashed (sim.ts, runBulkSim); a measured
+    // Batch's has its count in it, so that a close call's check doesn't run the ranking's iterations again
+    const seed = seedOf(hashString(hashString(json[0]) + hashString('{}') + hashString(json.slice(1).join(',')) + (fixed ? hashString(`fixed ${fixed}`) : '')));
     const id = `bisbound-batch-${++seq}`;
     const stones = [player.consumables && player.consumables.mhImbueId, player.consumables && player.consumables.ohImbueId].some(i => i === STONE || i === WEIGHTSTONE);
     const extra = stones ? [STONE, WEIGHTSTONE] : [];
     const raid = raidOf(s, player, gears[0], gears.flat(), extra);
     const baseRequest = {
       requestId: id, type: 'SimTypeIndividual', raid, encounter: s.encounter || {},
-      simOptions: { iterations: 0, randomSeed: String(seed), saveAllValues: true, precision: { targetErrorPct: pct, metric: PRECISION_METRIC[kind] || PRECISION_METRIC.dps } },
+      simOptions: fixed ? { iterations: fixed, randomSeed: String(seed), saveAllValues: true }
+        : { iterations: 0, randomSeed: String(seed), saveAllValues: true, precision: { targetErrorPct: pct, metric: PRECISION_METRIC[kind] || PRECISION_METRIC.dps } },
     };
     // everything the ranking depends on; the request's ID is only a name
-    const key = engineId ? hashKey([KEY_V, engineId, kind, JSON.stringify(Object.assign({}, baseRequest, { requestId: '' })), ...json].join('\n')) : '';
+    const key = engineId ? hashKey([KEY_V, engineId, kind, fixed ? `fixed ${fixed}` : `top ${top}`, JSON.stringify(Object.assign({}, baseRequest, { requestId: '' })), ...json].join('\n')) : '';
     const hit = key && known && known.get(key);
     if (hit && hit.r.every(x => x[0] < specs.length - 1)) return { seed, key, hit };
+    // a lane's request: the base request in the lane's gear and stones, without its sim options, which each block adds
+    const plain = lane => {
+      // with only the items its gear has: the request opened with every candidate's (as wowsims.com's does), but a lane
+      // sims one gear set, and hundreds of lanes each carrying all of them would fill the memory
+      const p = Object.assign({}, fitImbues(raid.parties[0].players[0], gears[lane]), { equipment: specs[lane] });
+      p.database = database(gears[lane], p, extra);
+      return enc('.proto.RaidSimRequest', Object.assign({}, baseRequest, { simOptions: undefined, raid: Object.assign({}, raid, { parties: [Object.assign({}, raid.parties[0], { players: [p] })] }) }));
+    };
+    // the presims resolve once per lane at the run's seed, when lane 0 has one, as on wowsims.com
+    const first = await resolvePresims(plain(0), seed, job);
+    const lanes = new Map([[0, Promise.resolve(first.has && first.request ? first.request : plain(0))]]);
+    const bytesOf = lane => {
+      if (!lanes.has(lane)) lanes.set(lane, first.has ? resolvePresims(plain(lane), seed, job).then(r => r.request || plain(lane)) : Promise.resolve(plain(lane)));
+      return lanes.get(lane);
+    };
+    const block = max => async (lane, round, tag) => {
+      const start = round * BLOCK;
+      const out = await runBlock(await bytesOf(lane), { requestId: `${id}-${lane}-${round}`, simOptions: { iterations: Math.min(BLOCK, max - start), randomSeed: String(seed + start), saveAllValues: true } }, job, tag);
+      const res = dec('.proto.RaidSimResult', out);
+      if (res.error) throw Object.assign(wsError(res.error), { lane });
+      return valuesOf(res, kind);
+    };
+    if (fixed) {
+      const values = gears.map(() => []), rounds = fixed / BLOCK;
+      await runLanes(job, gears.length, rounds, id, block(fixed), async (round, live, got) => {
+        live.forEach((lane, i) => { for (const v of got[i]) values[lane].push(v); });
+        const end = round + 1 >= rounds;
+        if (onRound) onRound({ end }, round, live.length);
+        return { leave: [], end };
+      });
+      const mean = a => a.reduce((x, y) => x + y, 0) / (a.length || 1);
+      const rows = values.slice(1).map((v, i) => [i, mean(v), paired(values[0], v) || 0]).sort((x, y) => y[1] - x[1] || x[0] - y[0]);
+      return { seed, key, fixed: { b: mean(values[0]), r: rows } };
+    }
     const W = workers.filter(wk => !wk.dead).length;
-    const opened = await ask('bulkRankingOpen', { session: id, workers: W, request: { requestId: id, baseRequest, candidates: specs.slice(1).map((gear, index) => ({ index, gear })) } },
+    const opened = await ask('bulkRankingOpen', { session: id, workers: W, request: Object.assign({ requestId: id, baseRequest, candidates: specs.slice(1).map((gear, index) => ({ index, gear })) }, top ? { topResults: top } : {}) },
       '.proto.BulkRankingOpenRequest', '.proto.BulkRankingOpenResult', job, SESSION);
     if (opened.error) throw wsError(opened.error);
     try {
       if (opened.lanes !== gears.length) throw new Error(`WoWSims' Batch opened ${opened.lanes} lanes for ${gears.length} gear sets.`);
-      const max = opened.maxIterations;
-      // a lane's request: the base request in the lane's gear and stones, without its sim options, which each block adds
-      const plain = lane => {
-        // with only the items its gear has: the request opened with every candidate's (as wowsims.com's does), but a lane
-        // sims one gear set, and hundreds of lanes each carrying all of them would fill the memory
-        const p = Object.assign({}, fitImbues(raid.parties[0].players[0], gears[lane]), { equipment: specs[lane] });
-        p.database = database(gears[lane], p, extra);
-        return enc('.proto.RaidSimRequest', Object.assign({}, baseRequest, { simOptions: undefined, raid: Object.assign({}, raid, { parties: [Object.assign({}, raid.parties[0], { players: [p] })] }) }));
-      };
-      // the presims resolve once per lane at the run's seed, when lane 0 has one, as on wowsims.com
-      const first = await resolvePresims(plain(0), seed, job);
-      const lanes = new Map([[0, Promise.resolve(first.has && first.request ? first.request : plain(0))]]);
-      const bytesOf = lane => {
-        if (!lanes.has(lane)) lanes.set(lane, first.has ? resolvePresims(plain(lane), seed, job).then(r => r.request || plain(lane)) : Promise.resolve(plain(lane)));
-        return lanes.get(lane);
-      };
       let result = null;
-      await runLanes(job, gears.length, Math.ceil(max / BLOCK), id,
-        async (lane, round, tag) => {
-          const start = round * BLOCK;
-          const out = await runBlock(await bytesOf(lane), { requestId: `${id}-${lane}-${round}`, simOptions: { iterations: Math.min(BLOCK, max - start), randomSeed: String(seed + start), saveAllValues: true } }, job, tag);
-          const res = dec('.proto.RaidSimResult', out);
-          if (res.error) throw Object.assign(wsError(res.error), { lane });
-          return valuesOf(res, kind);
-        },
+      await runLanes(job, gears.length, Math.ceil(opened.maxIterations / BLOCK), id, block(opened.maxIterations),
         async (round, live, values) => {
           const d = await ask('bulkRankingDecide', { session: id, round, blocks: live.map((lane, i) => ({ lane, values: values[i] })) },
             '.proto.BulkRankingDecideRequest', '.proto.BulkRankingDecideResult', job, SESSION);
@@ -926,9 +944,12 @@
   /* ---------- items, slots and enchants ---------- */
   // WoWSims' slots: 0 head … 9 feet, 10–11 rings, 12–13 trinkets, 14 main hand, 15 off hand, 16 ranged.
   const ONE_SLOT = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16];
-  // The search's items are keys: an item's ID, or for one with a random suffix ("of the Owl") suffix × 1,000,000 + ID
-  const SUF = 1e6;
-  const iid = k => k % SUF, sfx = k => Math.floor(k / SUF), keyOf = (id, rs) => (rs ? rs * SUF + id : id);
+  // The search's items are keys: an item's ID, its random suffix ("of the Owl") and its enchant in one number,
+  // enchant × 10^11 + suffix × 10^6 + ID. The pool's keys have no enchant: each item gets one where it goes.
+  const SUF = 1e6, ENC = 1e11;
+  const iid = k => k % SUF, sfx = k => Math.floor(k / SUF) % 1e5, encOf = k => Math.floor(k / ENC), bare = k => k % ENC;
+  const keyOf = (id, rs, e) => (e || 0) * ENC + (rs || 0) * SUF + id;
+  const withEnc = (k, e) => (k ? bare(k) + (e || 0) * ENC : 0);
   const itemOf = k => db.items.get(iid(k));
   const isWeapon = it => !!it && it.type === 13 && it.weaponType !== 5 && it.weaponType !== 7; // not a shield, not held in the off hand
   const twoHand = k => { const it = k && itemOf(k); return !!it && it.handType === 4; };
@@ -946,6 +967,14 @@
     if (en.type === 14 && ![1, 2, 3].includes(it.rangedWeaponType)) return false;
     if (it.rangedWeaponType && it.rangedWeaponType !== 5 && en.type !== 14) return false;
     return true;
+  }
+  // The kind of item an enchant goes on, as far as which ones fit: a slot, and in the hands a two-hander, a staff (some
+  // enchants are a staff's only), a main hand, an off-hand weapon, a shield or a held item; a bow, gun or crossbow.
+  function encClass(n, it) {
+    if (n === 14) return it.handType === 4 ? (it.weaponType === 8 ? 'staff' : 'two') : 'main';
+    if (n === 15) return it.weaponType === 7 ? 'shield' : it.weaponType === 5 ? 'held' : 'off';
+    if (n === 16) return [1, 2, 3].includes(it.rangedWeaponType) ? 'scope' : 'ranged';
+    return String(n);
   }
   // Where an item can go: its slot, either ring or trinket slot, or for a weapon 'two' (both hands), 14 and/or 15.
   function places(it, dual) {
@@ -974,8 +1003,14 @@
     return false;
   }
   const ilvlOf = it => Number((((it && it.scalingOptions) || {})[0] || {}).ilvl) || 0;
-  // WoWSims' Profession (proto/common.proto), for "Crafted (Blacksmithing)"
-  const PROFESSIONS = ['', 'Alchemy', 'Blacksmithing', 'Enchanting', 'Engineering', 'Herbalism', 'Leatherworking', 'Mining', 'Skinning', 'Tailoring'];
+  // WoWSims' Profession (proto/common.proto), by number; an export names them ("Tailoring")
+  const PROFESSIONS = { 1: 'Alchemy', 2: 'Blacksmithing', 3: 'Enchanting', 4: 'Engineering', 5: 'Herbalism', 6: 'Inscription', 8: 'Leatherworking', 9: 'Mining', 10: 'Skinning', 11: 'Tailoring' };
+  const profNum = p => (Number.isInteger(p) ? p : Number(Object.keys(PROFESSIONS).find(n => PROFESSIONS[n] === p)) || 0);
+  // WoWSims' AreaType (proto/common.proto): an export names them too ("AreaTypeForestGrassland")
+  const AREA_TYPES = ['AreaTypeUnknown', 'AreaTypeForestGrassland', 'AreaTypeMountainous', 'AreaTypeSnowy', 'AreaTypeDesert', 'AreaTypeSwamp',
+    'AreaTypeWasteland', 'AreaTypeHaunted', 'AreaTypeCavernous', 'AreaTypeVolcanic', 'AreaTypeStrongholdsCities', 'AreaTypeDay', 'AreaTypeNight',
+    'AreaTypeWater', 'AreaTypeSpring', 'AreaTypeSummer', 'AreaTypeAutumn', 'AreaTypeWinter'];
+  const areaNum = a => (Number.isInteger(a) ? a : Math.max(0, AREA_TYPES.indexOf(a)));
   // Where an item comes from, as WoWSims' database says, in a few words: its first source
   function sourceOf(it) {
     const src = (it.sources || [])[0] || {}, zone = id => ((db.zones.get(id) || {}).name || '');
@@ -1000,18 +1035,48 @@
     if (it.factionRestriction) return Number(it.factionRestriction) || 0;
     const src = (it.sources || []).filter(Boolean);
     if (src.some(x => x.pvp)) {
-      if (HORDE_PVP.test(it.name || '')) return 2;
-      if (ALLIANCE_PVP.test(it.name || '')) return 1;
+      // by its name, else its set's ("Premier Mooncloth Hood" is of the Lieutenant Commander's Investiture)
+      for (const t of [it.name || '', it.setName || '']) {
+        if (HORDE_PVP.test(t)) return 2;
+        if (ALLIANCE_PVP.test(t)) return 1;
+      }
+      // a PvP reward is one faction's: the one its sources name (Sergeant Ba'sha's cloak), the others name none
+      const f = [...new Set(src.map(x => { const v = x.quest || x.soldBy || x.rep; return v ? Number(v.faction || v.factionId) || 0 : 0; }).filter(Boolean))];
+      if (f.length === 1) return f[0];
     }
     const sides = src.map(x => { const v = x.quest || x.soldBy || x.rep; return v ? Number(v.faction || v.factionId) || 0 : 0; });
     return sides.length && sides.every(f => f && f === sides[0]) ? sides[0] : 0;
+  }
+  const FACTION = { A: 1, H: 2 }; // a guide's faction for an item, where WoWSims' sources don't say
+  // The rewards of a quest you pick one of (Onyxia's head: the pendant, the ring or the talisman): items whose every
+  // source is a quest, by those quests, where there are two or more. Item → its quests, and those quests → their items.
+  let questChoice = null;
+  function questGroups() {
+    if (questChoice) return questChoice;
+    const byQuests = new Map();
+    for (const it of db.items.values()) {
+      const src = (it.sources || []).filter(Boolean);
+      if (!src.length || !src.every(x => x.quest && x.quest.id)) continue;
+      const q = [...new Set(src.map(x => x.quest.id))].sort((a, b) => a - b).join(',');
+      byQuests.set(q, [...(byQuests.get(q) || []), it.id]);
+    }
+    const of = new Map(), items = new Map();
+    for (const [q, ids] of byQuests) if (ids.length > 1) { items.set(q, ids); for (const id of ids) of.set(id, q); }
+    return (questChoice = { of, items });
   }
   // The search's own items: rare or better, this item level or higher, from this phase or before, and not a test item
   const WIDE_QUALITY = 3, WIDE_ILVL = 55;
   const TEST_ITEM = /^(monster - |test |\[ph\]|zz|deprecated)/i;
 
   /* ---------- the best gear set ---------- */
-  const MAX_ROUNDS = 8;
+  const MAX_ROUNDS = 12;
+  const CHECK_N = 5000; // a close call's own Batch: this many iterations per gear set
+  const ENCH_N = 1000;  // every enchant of each kind of weapon you don't wield, once, before the rounds
+  const SET_N = 600;    // each tier set piece alone, every round, to choose and order a set's pieces
+  const VAR_N = 1000;   // a slot's item in its other enchants and suffixes
+  const SCREEN_N = 1000, HANDS = 8, PAIRS_MAX = 1500; // the weapons: past this many pairs, the best few of each hand together
+  const NEAR = 3;
+  const Z95 = [1.645, 1.96, 2.128, 2.241, 2.326]; // one-sided 95 % for the best of 1 to 5 rows (Bonferroni)
   async function bis(m) {
     const job = m.job;
     cancelled.delete(job);
@@ -1024,7 +1089,9 @@
     if (m.race) player.race = m.race;
     const kind = PRECISION_METRIC[m.metric] ? m.metric : 'dps';
     const pct = batchPct(Number(m.target)); // the Batches' Target ±
-    const enchanter = [player.profession1, player.profession2].some(p => p === ENCHANTING || p === 'Enchanting');
+    const profs = new Set([player.profession1, player.profession2].map(profNum).filter(Boolean)); // your WoWSims settings' professions
+    const enchanter = profs.has(ENCHANTING);
+    const u = m.use && typeof m.use === 'object' && Number.isInteger(m.use.cls) && Array.isArray(m.use.weapons) && Array.isArray(m.use.ranged) ? m.use : null;
 
     // your gear; an item WoWSims doesn't know yet is left out (an empty slot), and said so
     const unknownWorn = [];
@@ -1036,69 +1103,82 @@
       const suffix = Number(x.randomSuffix) && db.suffixes.has(Number(x.randomSuffix)) ? Number(x.randomSuffix) : 0; // "of the Owl"
       return Object.assign({ id: Number(x.id) }, suffix ? { randomSuffix: suffix } : {}, enchant ? { enchant } : {});
     });
-    const B = base.map(x => (x ? x.id : 0));
-    const own = new Map(base.filter(Boolean).map(x => [x.id, x]));
-    // the enchants a slot can have: yours there, then the guide's for it (BiSbound sends those), each where it fits
-    const ench = Array.from({ length: 17 }, (_, n) => [base[n] && base[n].enchant, ...((m.enchants || {})[n] || [])]
-      .map(Number).filter(e => e && db.enchants.has(e) && (enchanter || (n !== 10 && n !== 11))));
-    const piece = (n, k) => {
-      if (base[n] && base[n].id === k) return base[n]; // yours, with its random suffix and enchant
-      const id = iid(k), it = db.items.get(id), x = { id };
-      if (sfx(k)) x.randomSuffix = sfx(k); // a drop, with the suffix being tried
-      else {
-        const mine = own.get(id); // yours, from the other ring or trinket slot
-        if (mine && mine.randomSuffix) x.randomSuffix = mine.randomSuffix;
-      }
-      const e = ench[n].find(e => fits(e, it));
-      if (e) x.enchant = e;
-      return x;
-    };
-    const gearOf = keys => keys.map((k, n) => (k ? piece(n, k) : null));
-    const rsOf = k => sfx(k) || (own.get(k) || {}).randomSuffix || 0; // a drop's suffix, or yours
+    const B = base.map(x => (x ? keyOf(x.id, x.randomSuffix, x.enchant) : 0));
+    const gearOf = keys => keys.map(k => (k ? Object.assign({ id: iid(k) }, sfx(k) ? { randomSuffix: sfx(k) } : {}, encOf(k) ? { enchant: encOf(k) } : {}) : null));
 
     // the items to choose from: an item with random suffixes once per suffix WoWSims knows
-    const pool = new Map(), missing = [], random = [];
-    const add = (id, guideSlot, wide) => {
+    const pool = new Map(), missing = [], random = [], needs = [];
+    // A PvP reward WoWSims gives no faction (Premier Magus Cuffs) has a twin, the other faction's, with the same stats:
+    // one of them, as the sim can't tell them apart
+    const twins = new Set();
+    const twinOf = it => {
+      const src = (it.sources || []).filter(Boolean);
+      if (!src.length || !src.every(x => x.pvp) || sideOf(it)) return '';
+      return JSON.stringify([it.type, it.armorType, it.weaponType, it.handType, it.rangedWeaponType, it.quality, it.setId, it.weaponSpeed, it.scalingOptions]);
+    };
+    const add = (id, guideSlot, wide, fac) => {
       const it = db.items.get(id);
       if (!it) { if (!wide) missing.push(id); return; }
-      const side = sideOf(it);
+      const side = sideOf(it) || fac || 0; // WoWSims' sources say, else the guide
       if (side && m.faction && side !== m.faction) return; // the other faction's
+      const twin = twinOf(it); // yours or the guide's first: a wide twin of one of them stays out
+      if (twin) { if (wide && twins.has(twin)) return; twins.add(twin); }
+      const prof = Number(it.requiredProfession) || 0; // Robe of the Archmage: a tailor's only
+      if (prof && !profs.has(prof)) { if (!wide && !base.some(x => x && x.id === id)) needs.push([id, prof]); return; }
+      const entry = { it, guideSlot, wide };
       if (it.randomSuffixOptions && it.randomSuffixOptions.length) {
         const options = it.randomSuffixOptions.map(Number).filter(r => db.suffixes.has(r));
         if (!options.length && !wide) random.push(id); // suffixes WoWSims doesn't know
-        for (const rs of options) pool.set(keyOf(id, rs), { it, guideSlot, wide });
+        for (const rs of options) if (!pool.has(keyOf(id, rs))) pool.set(keyOf(id, rs), entry);
         return;
       }
-      pool.set(id, { it, guideSlot, wide });
+      if (!pool.has(id)) pool.set(id, entry);
     };
+    // yours, as you have them, and every other suffix of yours that has one; one with random suffixes and none named
+    // (from your lists or Battle.net) is no real item, and its suffixes take its place
+    for (const x of base) {
+      if (!x) continue;
+      const it = db.items.get(x.id), r = it.randomSuffixOptions && it.randomSuffixOptions.length;
+      if (!r || x.randomSuffix) pool.set(keyOf(x.id, x.randomSuffix), { it, guideSlot: '', wide: false, own: true });
+      if (twinOf(it)) twins.add(twinOf(it));
+      if (r) add(x.id, '', false);
+    }
+    // the raid drops of the raids you left out (m.skip), and their zones' (m.skipZones)
+    // (and the other rewards of a quest one of them is: the Head of Onyxia's pendant and talisman with its signet). Not
+    // an item a vendor sells, a crafter makes or a reputation or PvP rank gives as well (Valiant's Waistguard).
+    const skip = new Set((Array.isArray(m.skip) ? m.skip : []).map(Number));
+    const qg = questGroups();
+    for (const id of [...skip]) for (const x of qg.items.get(qg.of.get(id)) || []) skip.add(x);
+    const raidOnly = it => skip.has(it.id) && !(it.sources || []).some(x => x && (x.soldBy || x.crafted || x.rep || x.pvp));
+    const skipZones = new Set((Array.isArray(m.skipZones) ? m.skipZones : []).map(Number));
+    const dropsIn = it => (it.sources || []).some(x => x && x.drop && skipZones.has(Number(x.drop.zoneId)));
     const listed = new Set();
     for (const p of m.pool || []) {
       const id = Number(p && p.id);
-      if (!id || id >= SUF || listed.has(id) || own.has(id)) continue;
+      if (!id || id >= SUF || listed.has(id) || (db.items.has(id) && raidOnly(db.items.get(id)))) continue;
       listed.add(id);
-      add(id, (p && p.slot) || '', false);
+      add(id, (p && p.slot) || '', false, FACTION[p && p.fac] || 0);
     }
+    // the phase most of the raids' drops have in WoWSims' database: a few of them are a later phase's there (Hyjal's
+    // item level 75 drops are phase 2), and so are the Classic raids' items (Naxxramas, Ahn'Qiraj), which Forever doesn't have
+    const phases = new Map();
+    for (const p of m.pool || []) {
+      const it = p && p.from === 'raid' && db.items.get(Number(p.id));
+      if (it) phases.set(Number(it.phase) || 1, (phases.get(Number(it.phase) || 1) || 0) + 1);
+    }
+    const phase = [...phases].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([ph]) => ph)[0] || 1;
     // and every other item in WoWSims' database that you can use (BiSbound sends who can: m.use), as wowsims.com's
     // gear picker offers them: PvP rewards, crafted and quest items, world drops, every tier piece. Not the drops of
-    // raids you left out (m.skip), nor items from a later phase than the raids'. Weapons only of the kinds your gear
-    // or the guide's list has: a two-hander, a one-hander, an off hand, a ranged weapon.
-    const u = m.use && typeof m.use === 'object' && Number.isInteger(m.use.cls) && Array.isArray(m.use.weapons) && Array.isArray(m.use.ranged) ? m.use : null;
+    // raids you left out, nor items from a later phase than the raids'. Weapons only of the kinds your gear or the
+    // guide's list has (a two-hander, a one-hander, an off hand, a ranged weapon), and for a class that dual wields,
+    // one-handers in both hands. Below rare or item level 55 too: an item a guide lists for any spec (m.extra), and one
+    // with stats in the fight's area (the Cleansed Vilebranch Icon's spell damage in a forest).
+    const kinds = new Set((m.pool || []).map(p => p && p.slot).filter(Boolean));
+    if (B[14]) kinds.add(twoHand(B[14]) ? 'twohand' : 'mainhand');
+    if (B[15]) kinds.add('offhand');
+    if (B[16]) kinds.add('ranged');
+    if (u && u.dual === true) { kinds.add('mainhand'); kinds.add('offhand'); }
     if (u) {
-      const skip = new Set((Array.isArray(m.skip) ? m.skip : []).map(Number));
-      const skipZones = new Set((Array.isArray(m.skipZones) ? m.skipZones : []).map(Number)); // and their zones' drops
-      const dropsIn = it => (it.sources || []).some(x => x && x.drop && skipZones.has(Number(x.drop.zoneId)));
-      // the phase most of the raids' drops have in WoWSims' database: a few of them are a later phase's there (Hyjal's
-      // item level 75 drops are phase 2), and so are the Classic raids' items (Naxxramas, Ahn'Qiraj), which Forever doesn't have
-      const phases = new Map();
-      for (const p of m.pool || []) {
-        const it = p && p.from === 'raid' && db.items.get(Number(p.id));
-        if (it) phases.set(Number(it.phase) || 1, (phases.get(Number(it.phase) || 1) || 0) + 1);
-      }
-      const phase = [...phases].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([ph]) => ph)[0] || 1;
-      const kinds = new Set((m.pool || []).map(p => p && p.slot).filter(Boolean));
-      if (B[14]) kinds.add(twoHand(B[14]) ? 'twohand' : 'mainhand');
-      if (B[15]) kinds.add('offhand');
-      if (B[16]) kinds.add('ranged');
       const fitsKinds = it => {
         if (it.type === 14) return kinds.has('ranged');
         if (it.type !== 13) return true;
@@ -1106,39 +1186,56 @@
         if (it.handType === 3 || it.weaponType === 5 || it.weaponType === 7) return kinds.has('offhand');
         return kinds.has('mainhand');
       };
-      const profs = [player.profession1, player.profession2];
+      const extra = new Set((Array.isArray(m.extra) ? m.extra : []).map(Number));
+      const areas = new Set(((s.encounter || {}).areaTypes || []).map(areaNum).filter(Boolean));
+      const inArea = it => Object.values(it.scalingOptions || {}).some(o => o && (o.areaStats || []).some(a => areas.has(Number(a && a.areaType))));
       for (const it of db.items.values()) {
         const id = it.id;
-        if (listed.has(id) || own.has(id) || skip.has(id) || id >= SUF) continue;
-        if ((Number(it.quality) || 0) < WIDE_QUALITY || ilvlOf(it) < WIDE_ILVL || (Number(it.phase) || 1) > phase) continue;
+        if (listed.has(id) || raidOnly(it) || id >= SUF || (Number(it.phase) || 1) > phase) continue;
+        if (((Number(it.quality) || 0) < WIDE_QUALITY || ilvlOf(it) < WIDE_ILVL) && !extra.has(id) && !(inArea(it) && ilvlOf(it) >= 45)) continue;
         if (TEST_ITEM.test(it.name || '') || !usable(it, u) || !fitsKinds(it) || dropsIn(it)) continue;
-        if (it.requiredProfession && !profs.includes(it.requiredProfession) && !profs.includes(PROFESSIONS[it.requiredProfession])) continue;
         add(id, '', true);
       }
     }
-    const poolSize = new Set([...pool.keys(), ...own.keys()].map(iid)).size;
-    // a dual wielder: a weapon in your off hand, or one on the guide's off-hand list
-    const dual = isWeapon(itemOf(B[15])) || [...pool.values()].some(p => p.guideSlot === 'offhand' && isWeapon(p.it));
+    const poolSize = new Set([...pool.keys()].map(iid)).size;
+    // a dual wielder: a class that does, a weapon in your off hand, or one on the guide's off-hand list
+    const dual = (u && u.dual === true) || isWeapon(itemOf(B[15])) || [...pool.values()].some(p => p.guideSlot === 'offhand' && isWeapon(p.it));
     // where each item can go, in key order so the same items make the same Batches
     const opts = Array.from({ length: 17 }, () => new Set()), twos = new Set();
-    for (const k of [...pool.keys(), ...own.keys()].sort((a, b) => a - b)) {
+    for (const k of [...pool.keys()].sort((a, b) => a - b)) {
       for (const at of places(itemOf(k), dual)) (at === 'two' ? twos : opts[at]).add(k);
     }
 
-    const valid = keys => {
-      const seen = new Set();
-      for (const k of keys) {
+    // What can't be worn together: two rewards of one quest (questGroups), two of an item you get once, both hands' and
+    // a two-hander, two of one unique-equipped group.
+    const choice = qg.of;
+    // two of one item: not unique, and not a quest's reward (which you get once), or two you have
+    const twice = id => {
+      const it = db.items.get(id);
+      if (!it || it.unique || Number(it.limitCategory)) return false;
+      const src = (it.sources || []).filter(Boolean);
+      return !src.length || !src.every(x => x.quest) || base.filter(x => x && x.id === id).length >= 2;
+    };
+    const lc = k => (k && Number((itemOf(k) || {}).limitCategory)) || 0;
+    // the first two slots that can't be together, or null
+    const clash = keys => {
+      if (twoHand(keys[14]) && keys[15]) return [14, 15];
+      const at = new Map(), picked = new Map();
+      for (let n = 0; n < 17; n++) {
+        const k = keys[n];
         if (!k) continue;
-        if (itemOf(k).unique) { if (seen.has(iid(k))) return false; seen.add(iid(k)); }
+        const id = iid(k), q = choice.get(id);
+        if (at.has(id) && !twice(id)) return [at.get(id), n];
+        at.set(id, n);
+        if (q && picked.has(q) && iid(keys[picked.get(q)]) !== id) return [picked.get(q), n];
+        if (q) picked.set(q, n);
       }
-      const one = (a, b) => keys[a] && keys[b] && iid(keys[a]) === iid(keys[b]);
       // and two rings or trinkets of one unique-equipped group (WoWSims' limitCategory: the Watchers' four Signets of
       // Brilliance, Don Julio's and Don Rodrigo's Band), which WoWSims' own Batch won't pair either
-      const lc = n => (keys[n] && Number((itemOf(keys[n]) || {}).limitCategory)) || 0;
-      const group = (a, b) => lc(a) !== 0 && lc(a) === lc(b);
-      if (one(10, 11) || one(12, 13) || group(10, 11) || group(12, 13)) return false; // two of one ring or trinket: no
-      return !(twoHand(keys[14]) && keys[15]);
+      for (const [a, b] of [[10, 11], [12, 13]]) if (lc(keys[a]) && lc(keys[a]) === lc(keys[b])) return [a, b];
+      return null;
     };
+    const valid = keys => !clash(keys);
     const apply = (keys, ch) => {
       const t = keys.slice();
       for (const [n, k] of Object.entries(ch)) t[n] = k;
@@ -1151,66 +1248,168 @@
       return list.filter(t => valid(t) && !seen.has(t.join(',')) && seen.add(t.join(',')));
     };
 
-    // The Batches: one per slot (each ring and trinket slot with the other one kept), both hands together, and per tier
-    // set its pieces together. Each gives its candidates against the set so far.
+    // The enchants: every one in WoWSims' database from this phase or before (a trainer's or a vendor's formula, a
+    // reputation's, a drop's, an armor kit, an arcanum), for your class, a ring's for an enchanter only. Per kind of item
+    // the ones no other beats in every stat (a proc, a haste and the like always stay).
+    const catalogue = new Map();
+    const plainEnc = en => !en.procKind && !(en.enchantEffects || []).length && !(en.pseudoStats || []).some(Boolean);
+    const encVec = en => [...(en.stats || []), Number(en.weaponDamage) || 0];
+    const beats = (a, b) => {
+      const x = encVec(a), y = encVec(b);
+      let more = false;
+      for (let i = 0; i < Math.max(x.length, y.length); i++) {
+        if ((x[i] || 0) < (y[i] || 0)) return false;
+        if ((x[i] || 0) > (y[i] || 0)) more = true;
+      }
+      return more || a.effectId < b.effectId; // the same stats: one of them
+    };
+    const choices = (n, k) => {
+      const it = itemOf(k), c = encClass(n, it);
+      if (!catalogue.has(c)) {
+        const all = []; // per effect, its record for this kind of item (Agility is a phase 1 weapon's, a phase 2 glove's)
+        for (const recs of db.enchantKinds.values()) {
+          const en = recs.find(r => fitsKind(r, it) && (Number(r.phase) || 1) <= phase && (!(r.classAllowlist || []).length || (u && r.classAllowlist.includes(u.cls))));
+          if (en && ((n !== 10 && n !== 11) || enchanter) && (!plainEnc(en) || encVec(en).some(v => v > 0))) all.push(en);
+        }
+        catalogue.set(c, all.filter(a => !plainEnc(a) || !all.some(b => b !== a && plainEnc(b) && beats(b, a))).map(en => en.effectId).sort((a, b) => a - b));
+      }
+      return catalogue.get(c);
+    };
+    // Each kind's enchant: yours on the item of that kind you wear, and for a kind you don't wear, the best of them on
+    // one (below). A new item gets its kind's: a staff and a one-hander each get their own, the way you'd enchant them.
+    const bestE = new Map();
+    const learn = keys => keys.forEach((k, n) => { if (k) bestE.set(encClass(n, itemOf(k)), encOf(k)); });
+    const dress = (n, k) => {
+      if (!k) return 0;
+      const e = bestE.get(encClass(n, itemOf(k))) || 0;
+      return withEnc(k, e && fits(e, itemOf(k)) ? e : 0);
+    };
+    // the set with slot n's item in each other enchant
+    const alts = (S, n) => (S[n] ? choices(n, S[n]).filter(e => e !== encOf(S[n])).map(e => apply(S, { [n]: withEnc(S[n], e) })) : []);
+    // and with its item's other random suffixes ("of the Eagle" for "of the Owl"), in its enchant
+    const fromOf = (S, n) => (n === 14 && twoHand(S[14]) ? twos : opts[n]);
+    const sfxOf = (S, n) => {
+      const out = [];
+      if (S[n]) for (const k of fromOf(S, n)) if (iid(k) === iid(S[n]) && bare(k) !== bare(S[n])) out.push(apply(S, { [n]: withEnc(k, encOf(S[n])) }));
+      return out;
+    };
+    // another item for slot n: not the one there in another suffix, which is one of its variants
+    const other = (S, n) => k => !(S[n] && iid(k) === iid(S[n]) && bare(k) !== bare(S[n]));
+
+    // The Batches: one per slot (each ring and trinket slot with the other one kept) with its items, both hands together,
+    // and the tier sets' pieces together. Each gives its candidates against the set so far. And before a slot's items, its
+    // item in its other enchants, then in its other suffixes (each hand's apart), each measured at VAR_N iterations: in
+    // the items' Batch they'd fill the rows it shows, and each hand has its best enchant before the hands are compared.
     const groups = [];
     for (const n of [...ONE_SLOT, 10, 11, 12, 13]) {
-      groups.push({ slots: [n], cands: S => fresh(S, [...opts[n]].map(k => apply(S, { [n]: k }))) });
+      groups.push({ slots: [n], vars: [S => alts(S, n), S => sfxOf(S, n)], cands: async S => fresh(S, [...opts[n]].filter(other(S, n)).map(k => apply(S, { [n]: dress(n, k) }))) });
     }
+    // Both hands: every two-hander, and every main hand with no off hand or with each off hand, each with its kind's
+    // enchant, whatever you wield now. Past PAIRS_MAX pairs, the main hands alone first (with your off hand, or none),
+    // then the off hands (with your main hand, or the best one), each measured at SCREEN_N iterations, and the best
+    // HANDS of each together.
     groups.push({
       slots: [14, 15],
-      cands: S => {
-        const out = [...twos].map(k => apply(S, { 14: k, 15: 0 }));
-        if (!S[14] || twoHand(S[14])) { // from a two-hander: a one-hander with none, or each off hand of yours or the guide's
-          const ohs = [0, ...[...opts[15]].filter(k => own.has(k) || (pool.get(k) && !pool.get(k).wide))];
-          for (const mh of opts[14]) for (const oh of ohs) out.push(apply(S, { 14: mh, 15: oh }));
-        } else {
-          for (const mh of opts[14]) out.push(apply(S, { 14: mh }));
-          for (const oh of opts[15]) out.push(apply(S, { 15: oh }));
+      vars: [S => alts(S, 14), S => alts(S, 15), S => sfxOf(S, 14), S => sfxOf(S, 15)],
+      cands: async (S, label) => {
+        const one = !!S[14] && !twoHand(S[14]);
+        const out = [...twos].filter(other(S, 14)).map(k => apply(S, { 14: dress(14, k), 15: 0 }));
+        const mhs = [...opts[14]].filter(other(S, 14)), ohs = [...opts[15]].filter(other(S, 15));
+        if (mhs.length * (ohs.length + 1) <= PAIRS_MAX) {
+          for (const mh of mhs) for (const oh of [0, ...ohs]) out.push(apply(S, { 14: dress(14, mh), 15: dress(15, oh) }));
+          return fresh(S, out);
         }
+        const best = (r, n, list) => {
+          const seen = new Set(list.map(iid));
+          let more = 0;
+          for (const x of r ? r.rows : []) {
+            const k = x.keys[n];
+            if (k && !seen.has(iid(k)) && more < HANDS) { seen.add(iid(k)); list.push(k); more++; }
+          }
+          return list;
+        };
+        // your main hand in the off hand: with it, a main hand your off hand can't go with (a unique one, your off
+        // hand's other copy) is screened too, and they can swap
+        const sw = one && S[15] && opts[15].has(bare(S[14])) ? dress(15, bare(S[14])) : 0;
+        const rm = await rank(S, fresh(S, mhs.map(mh => {
+          const t = apply(S, { 14: dress(14, mh), 15: one ? S[15] : 0 });
+          return valid(t) || !sw ? t : apply(S, { 14: dress(14, mh), 15: sw });
+        })), Object.assign({}, label, { set: 'main' }), { fixed: SCREEN_N });
+        const mainHands = best(rm, 14, one ? [S[14]] : []);
+        const offHands = [S[15], sw].filter(Boolean);
+        const mh = one ? S[14] : mainHands[0];
+        if (mh && ohs.length) {
+          const ro = await rank(S, fresh(S, ohs.map(oh => apply(S, { 14: mh, 15: dress(15, oh) }))),
+            Object.assign({}, label, { set: 'off' }), { fixed: SCREEN_N });
+          best(ro, 15, offHands);
+        }
+        for (const a of mainHands) for (const b of [0, ...offHands]) out.push(apply(S, { 14: a, 15: b }));
         return fresh(S, out);
       },
     });
-    const sets = new Map();
-    for (const k of [...pool.keys(), ...own.keys()]) {
+    // The tier sets, any piece type (rings, trinkets and weapons too): per set its pieces you wear, then the others
+    // best first, each alone against the set (a slot's pieces are its set's role variants: a healer's, a caster's), and
+    // the set on 2, 3, … of them. And out of a set you wear: its pieces swapped for each slot's best other item, 2, 3, …
+    // at a time, which one change at a time can't do when each step loses the set's bonus.
+    const setPieces = new Map();
+    for (const k of [...pool.keys()].sort((a, b) => a - b)) {
       const it = itemOf(k);
-      if (!it.setId || !(it.type >= 1 && it.type <= 10)) continue;
-      const bySlot = sets.get(it.setId) || new Map();
-      bySlot.set(it.type - 1, [...(bySlot.get(it.type - 1) || []), k].sort((a, b) => a - b));
-      sets.set(it.setId, bySlot);
+      if (!it.setId) continue;
+      const at = [...new Set(places(it, dual).map(p => (p === 'two' ? 14 : p)))];
+      if (at.length) setPieces.set(it.setId, [...(setPieces.get(it.setId) || []), { k, at }]);
     }
-    // A set's pieces together, in one Batch for every set: too many to try each mix (a set of 8 pieces has 247), so per set
-    // its slots in order (the ones you wear it in first, then each piece's last row in its slot's Batch, best first,
-    // then the ones with no row there, by item level) and the set on the first 2, 3, … of them, with the piece that
-    // looked best in each slot. One change at a time is the slots' own Batches.
-    const tier = [...sets].filter(([, bySlot]) => bySlot.size >= 2).sort((a, b) => a[0] - b[0]);
+    const tier = [...setPieces].filter(([, ps]) => new Set(ps.map(p => iid(p.k))).size >= 2 && new Set(ps.flatMap(p => p.at)).size >= 2).sort((a, b) => a[0] - b[0]);
+    const setOf = k => (k && Number(itemOf(k).setId)) || 0;
     const lastRows = Array.from({ length: 17 }, () => new Map()); // a slot's items: their mean minus the set's, in its last Batch
-    const score = (n, k) => (lastRows[n].has(k) ? lastRows[n].get(k) : -Infinity);
-    const desc = (x, y) => (x === y ? 0 : y > x ? 1 : -1);
-    // in slot n, piece a before piece b; [n, a] before [m, b] across slots
-    const better = n => (a, b) => desc(score(n, a), score(n, b)) || desc(ilvlOf(itemOf(a)), ilvlOf(itemOf(b))) || a - b;
-    const first = S => ([n, a], [m, b]) => (a === S[n] ? 0 : 1) - (b === S[m] ? 0 : 1) || desc(score(n, a), score(m, b))
-      || desc(ilvlOf(itemOf(a)), ilvlOf(itemOf(b))) || n - m;
     if (tier.length) {
       groups.push({
         slots: [], set: '*',
-        cands: S => {
+        cands: async (S, label) => {
+          const solo = [], at = []; // a piece alone in a slot, and which set and slot that is
+          for (const [sid, ps] of tier) for (const p of ps) for (const n of p.at) {
+            if (S[n] && bare(S[n]) === p.k) continue;
+            const t = apply(S, { [n]: dress(n, p.k) });
+            if (valid(t)) { solo.push(t); at.push({ sid, n }); }
+          }
+          const worth = new Map(); // a set: its pieces, each with its slot and its mean minus the set's
+          const r = solo.length ? await rank(S, solo, Object.assign({}, label, { set: 'pieces' }), { fixed: SET_N }) : null;
+          if (r) {
+            const idx = new Map(solo.map((t, i) => [t.join(','), i]));
+            for (const row of r.rows) {
+              const a = at[idx.get(row.keys.join(','))];
+              if (!a) continue;
+              if (!worth.has(a.sid)) worth.set(a.sid, []);
+              worth.get(a.sid).push({ n: a.n, k: row.keys[a.n], d: row.avg - r.base });
+            }
+          }
           const out = [];
-          for (const [, bySlot] of tier) {
-            const pick = [...bySlot].map(([n, keys]) => [n, keys.includes(S[n]) ? S[n] : keys.slice().sort(better(n))[0]]);
-            pick.sort(first(S));
-            for (let k = 2; k <= pick.length; k++) {
-              const ch = Object.fromEntries(pick.slice(0, k).filter(([n, key]) => key !== S[n]));
+          for (const [sid] of tier) {
+            const picks = [];
+            for (let n = 0; n < 17; n++) if (setOf(S[n]) === sid) picks.push({ n, k: S[n] });
+            const used = new Set(picks.map(x => x.n)), ids = new Set(picks.map(x => iid(x.k)));
+            for (const x of (worth.get(sid) || []).sort((a, b) => b.d - a.d || a.n - b.n)) {
+              if (used.has(x.n) || ids.has(iid(x.k)) || (x.n === 15 && picks.some(p => p.n === 14 && twoHand(p.k))) || (twoHand(x.k) && used.has(15))) continue;
+              picks.push(x);
+              used.add(x.n);
+              ids.add(iid(x.k));
+            }
+            for (let j = 2; j <= picks.length; j++) {
+              const ch = Object.fromEntries(picks.slice(0, j).filter(x => x.k !== S[x.n]).map(x => [x.n, x.k]));
               if (Object.keys(ch).length >= 2) out.push(apply(S, ch));
             }
+            const away = picks.filter(x => x.k === S[x.n]).map(x => {
+              const alt = [...lastRows[x.n]].filter(([k]) => setOf(k) !== sid).sort((a, b) => b[1] - a[1])[0];
+              return alt && { n: x.n, k: dress(x.n, bare(alt[0])), d: alt[1] };
+            }).filter(Boolean).sort((a, b) => b.d - a.d);
+            for (let j = 2; j <= away.length; j++) out.push(apply(S, Object.fromEntries(away.slice(0, j).map(x => [x.n, x.k]))));
           }
           return fresh(S, out);
         },
       });
     }
 
-    // each Batch once per baseline and candidates: the same gear sets give the same seed, and so the same ranking
-    const memo = new Map(), bad = new Set(), failed = new Set();
+    // each Batch once per baseline, candidates and kind: the same gear sets give the same seed, and so the same ranking
+    const memo = new Map(), bad = new Set(), badSets = new Set(), failed = new Set();
     // and the ones kept from earlier searches, as BiSbound sends them: { b: baseline, r: [[candidate, mean, paired error]], it: runs }
     const known = new Map();
     for (const [k, e] of Object.entries(m.known && typeof m.known === 'object' ? m.known : {})) {
@@ -1218,42 +1417,71 @@
         && e.r.every(x => Array.isArray(x) && Number.isInteger(x[0]) && x[0] >= 0 && Number.isFinite(x[1]) && Number.isFinite(x[2]))) known.set(k, e);
     }
     let batches = 0, iterations = 0, last = 0;
-    const rank = async (S, list, label) => {
+    async function rank(S, list, label, opt = {}) {
       for (;;) {
-        list = list.filter(t => !t.some(k => k && bad.has(iid(k))));
+        list = list.filter(t => !t.some(k => k && bad.has(iid(k))) && !badSets.has(t.join(',')));
         if (!list.length) return null;
-        const id = S.join(',') + '|' + list.map(t => t.join(',')).join(';');
-        if (memo.has(id)) return memo.get(id);
+        const id = S.join(',') + '|' + JSON.stringify(opt) + '|' + list.map(t => t.join(',')).join(';');
+        // the rows, on this list: a Batch seen before comes back on the gear sets it's given now
+        const out = ({ base, rows }) => ({ base, n: list.length, rows: rows.map(([i, avg, err]) => ({ keys: list[i], avg, err })) });
+        if (memo.has(id)) return out(memo.get(id));
         try {
           let it = 0;
-          const { result, key, hit } = await batch(job, s, player, [S, ...list].map(gearOf), kind, (d, round, lanes) => {
+          const { result, key, hit, fixed } = await batch(job, s, player, [S, ...list].map(gearOf), kind, (d, round, lanes) => {
             it += lanes * BLOCK;
             const now = Date.now();
             if (now - last < 250 && !d.end) return;
             last = now;
             post(Object.assign({ op: 'progress', job, stage: 'batch', sets: list.length + 1, lanes, it, workers: workers.filter(wk => !wk.dead).length }, label));
-          }, known, pct);
+          }, known, pct, opt);
           let base, rows; // rows: [candidate, mean, paired error]
           if (hit) {
             ({ b: base, r: rows, it } = hit);
             post({ op: 'cache', job, key }); // used again
           } else {
-            const avg = r => Number((r && r.dpsMetrics && r.dpsMetrics.avg) || 0);
-            base = avg(result.baseline);
-            rows = (result.topResults || []).map(r => [Number(r.candidateIndex) || 0, avg(r), Number(r.pairedErrorToBaseline) || 0]);
+            if (fixed) ({ b: base, r: rows } = fixed);
+            else {
+              const avg = r => Number((r && r.dpsMetrics && r.dpsMetrics.avg) || 0);
+              base = avg(result.baseline);
+              rows = (result.topResults || []).map(r => [Number(r.candidateIndex) || 0, avg(r), Number(r.pairedErrorToBaseline) || 0]);
+            }
             if (key) post({ op: 'cache', job, key, entry: { b: base, r: rows, it } });
           }
           iterations += it;
           batches++;
-          const out = { base, rows: rows.map(([i, avg, err]) => ({ keys: list[i], avg, err })) };
-          memo.set(id, out);
-          return out;
+          memo.set(id, { base, rows });
+          return out({ base, rows });
         } catch (err) {
           if (!(err.lane > 0)) throw err;
-          // a candidate WoWSims can't sim: its new items are left out, and the Batch runs again without them
-          for (const k of list[err.lane - 1]) if (k && !S.includes(k)) { bad.add(iid(k)); failed.add(iid(k)); }
+          // a candidate WoWSims can't sim leaves, and so do its new items: the Batch runs again without them
+          const t = list[err.lane - 1];
+          badSets.add(t.join(','));
+          for (const k of t) if (k && !S.some(x => iid(x) === iid(k))) { bad.add(iid(k)); failed.add(iid(k)); }
         }
       }
+    }
+    // A Batch's top row, if it beats the set for sure. Out of hundreds of gear sets one tops the set by chance, and
+    // WoWSims' Batch settles its rows with each other, not with the set. So a top row only a little ahead (or any, with
+    // always) goes into a Batch of its own with the other rows that topped the set (a seed of its own), at CHECK_N
+    // iterations each, and is in only if it beats the set there by more than 1.645 to 2.33 paired errors (95 %, for
+    // the best of the rows checked). Otherwise the set keeps its item: yours, on a tie.
+    const checked = new Map(); // this round's checks' rows: against which set, which gear set; gain, paired error, the bar, cleared
+    const decide = async (S, r, label, always) => {
+      const top = r ? r.rows.filter(x => x.avg > r.base).slice(0, 5) : [];
+      if (!top.length) return null;
+      const g = top[0].avg - r.base, e = top[0].err || 0;
+      if (!always && g > (2 + Math.sqrt(2 * Math.log(Math.max(2, r.n)))) * e) return top[0].keys;
+      post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, label, { set: 'check' }));
+      const c = await rank(S, top.map(x => x.keys), Object.assign({}, label, { set: 'check' }), { fixed: CHECK_N });
+      if (!c) return null;
+      const z = Z95[Math.min(c.rows.length, Z95.length) - 1];
+      let pick = null, lead = 0;
+      for (const x of c.rows) {
+        const v = x.avg - c.base - z * (x.err || 0);
+        checked.set(S.join(',') + '|' + x.keys.join(','), { d: x.avg - c.base, err: x.err || 0, m: z * (x.err || 0), pass: v > 0 });
+        if (v > lead) { lead = v; pick = x.keys; }
+      }
+      return pick;
     };
 
     // your gear, as Simulate sims it, first: it also tells whether the settings sim at all
@@ -1275,13 +1503,52 @@
     const fB = await simulate(B);
     if (!(fB.avg > 0)) throw new Error(`WoWSims gives your gear 0 ${kind.toUpperCase()}. Check your WoWSims settings: rotation, talents and fight.`);
 
+    // The search starts from your gear, less what can't be worn together (the lower item of the two goes)
+    let S = B.slice();
+    const cleared = [];
+    for (let p = clash(S), i = 0; p && i < 17; p = clash(S), i++) {
+      const [a, b] = p, n = a === 14 && b === 15 && twoHand(S[14]) ? 15 : ilvlOf(itemOf(S[a])) < ilvlOf(itemOf(S[b])) ? a : b;
+      cleared.push(iid(S[n]));
+      S[n] = 0;
+    }
+    learn(S);
+    // Each kind of weapon you don't wield now gets its enchant before the rounds: every one you can get for it, once,
+    // at ENCH_N iterations each, on one item of that kind (of the highest item level, that can go with the other hand),
+    // and the best. Your own items' enchants are their variants' Batches', each round.
+    {
+      const list = [], what = [];
+      const worn = new Set([14, 15].filter(n => S[n]).map(n => encClass(n, itemOf(S[n]))));
+      const on = (n, k, mh) => (n === 14 ? apply(S, { 14: k, 15: 0 }) : apply(S, { 14: mh, 15: k }));
+      const one = new Map(); // a kind you don't wield: [slot, its item]
+      const pick = (n, k, mh) => {
+        const c = encClass(n, itemOf(k)), r = one.get(c);
+        if (!worn.has(c) && (!r || ilvlOf(itemOf(k)) > ilvlOf(itemOf(r[1]))) && valid(on(n, k, mh))) one.set(c, [n, k]);
+      };
+      for (const k of [...twos, ...opts[14]]) pick(14, k, 0);
+      // the off hands with your one-hander, or the main hands' one (on no off hand: a two-hander's, or none)
+      const mh = S[14] && !twoHand(S[14]) ? S[14] : one.has('main') ? one.get('main')[1] : 0;
+      if (mh) for (const k of opts[15]) pick(15, k, mh);
+      for (const [c, [n, k]] of one) for (const e of choices(n, k)) {
+        const t = on(n, withEnc(k, e), mh);
+        if (valid(t) && !same(t, S)) { list.push(t); what.push({ c, e }); }
+      }
+      if (list.length) {
+        const label = { round: 0, batch: 1, of: 1, slots: [], set: 'ench' };
+        post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, label));
+        const r = await rank(S, list, label, { fixed: ENCH_N });
+        const idx = new Map(list.map((t, i) => [t.join(','), i])), done = new Set();
+        for (const row of r ? r.rows : []) { // best first
+          const w = what[idx.get(row.keys.join(','))];
+          if (w && !done.has(w.c)) { done.add(w.c); bestE.set(w.c, w.e); }
+        }
+      }
+    }
+
     // Two changes at once. A round that keeps the set can still miss a better one that takes two changes together, each
     // worse alone: gloves with spell hit make a ring with spell hit worth less, and so a ring with crit better, but the
     // gloves' Batch has the old ring and the ring's Batch the old gloves. So when a round keeps the set, the best few rows
-    // of each of its Batches, two at a time from different Batches and slots, go into one more Batch. Out of a thousand
-    // pairs one can top the set by chance, so the ones that topped it go into a small Batch of their own, with its own
-    // seed: its top row in when it beats the set there by more than its paired error, and the rounds go on from there.
-    const NEAR = 3;
+    // of each of its Batches (one per item), two at a time from different Batches and slots, go into one more Batch, and
+    // its top rows are checked as above.
     const changesOf = (S, keys) => Object.fromEntries(keys.map((k, n) => [n, k]).filter(([n, k]) => k !== S[n]));
     const pairsOf = (S, near) => {
       const out = [];
@@ -1295,63 +1562,93 @@
       return fresh(S, out);
     };
 
-    // the Batches, round after round, each one's top row in when it sims higher than the set, until a round keeps the set
-    let S = B.slice(), round = 0;
+    // the Batches, round after round, each one's top row in when it beats the set, until a round keeps the set
+    let round = 0, converged = false;
     const seenSets = new Set([S.join(',')]);
     for (;;) {
       round++;
+      checked.clear(); // a check from an earlier round, against a set the search came back to, is old news
       let changed = false;
       const near = []; // this round's best rows that didn't beat the set, while it kept the set: as changes to it
       for (let g = 0; g < groups.length; g++) {
         check();
         const grp = groups[g], label = { round, batch: g + 1, of: groups.length, slots: grp.slots, set: grp.set || '' };
+        for (const [vi, vf] of (grp.vars || []).entries()) {
+          const v = fresh(S, vf(S));
+          if (!v.length) continue;
+          const lv = Object.assign({}, label, { slots: grp.slots.length > 1 ? [grp.slots[vi % grp.slots.length]] : grp.slots, set: vi < grp.slots.length ? 'vars' : 'sfx' });
+          post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, lv));
+          const rv = await rank(S, v, lv, { fixed: VAR_N });
+          const pv = await decide(S, rv, lv);
+          if (pv) {
+            S = pv;
+            learn(S);
+            changed = true;
+          } else if (rv && rv.rows.length && !changed) near.push({ g: `${g}.${vi}`, ch: changesOf(S, rv.rows[0].keys) }); // its best, for two changes at once
+        }
         post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, label));
-        const r = await rank(S, grp.cands(S), label);
+        const r = await rank(S, await grp.cands(S, label), label);
         if (r && !grp.set && grp.slots.length === 1) {
           const n = grp.slots[0];
           lastRows[n].clear();
-          for (const row of r.rows) if (row.keys[n] !== S[n]) lastRows[n].set(row.keys[n], row.avg - r.base);
+          for (const row of r.rows) if (iid(row.keys[n] || 0) !== iid(S[n] || 0)) lastRows[n].set(row.keys[n], row.avg - r.base);
         }
-        if (r && r.rows.length && r.rows[0].avg > r.base) {
-          S = r.rows[0].keys;
+        const pick = await decide(S, r, label);
+        if (pick) {
+          S = pick;
+          learn(S);
           changed = true;
         } else if (r && !changed) {
-          for (const row of r.rows.slice(0, NEAR)) near.push({ g, ch: changesOf(S, row.keys) });
+          const seen = new Set();
+          for (const row of r.rows) {
+            const ch = changesOf(S, row.keys), id = Object.entries(ch).map(([n, k]) => `${n}:${iid(k)}`).join(',');
+            if (seen.has(id) || seen.size >= NEAR) continue;
+            seen.add(id);
+            near.push({ g, ch });
+          }
         }
       }
       if (!changed) {
         check();
         const label = { round, batch: groups.length + 1, of: groups.length + 1, slots: [], set: '2' };
         post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, label));
-        const r = await rank(S, pairsOf(S, near), label);
-        const top = r ? r.rows.filter(x => x.avg > r.base).map(x => x.keys) : [];
-        if (top.length) {
-          const again = Object.assign({}, label, { set: '2+' });
-          post(Object.assign({ op: 'progress', job, stage: 'batch', it: 0 }, again));
-          const c = await rank(S, top, again);
-          if (c && c.rows.length && c.rows[0].avg - c.base > (c.rows[0].err || 0)) {
-            S = c.rows[0].keys;
-            changed = true;
-          }
+        const pick = await decide(S, await rank(S, pairsOf(S, near), label), label, true);
+        if (pick) {
+          S = pick;
+          learn(S);
+          changed = true;
         }
       }
-      if (!changed || round >= MAX_ROUNDS || seenSets.has(S.join(','))) break; // a set seen before: Batches going in a circle
+      if (!changed) { converged = true; break; }
+      if (round >= MAX_ROUNDS || seenSets.has(S.join(','))) break; // a set seen before: Batches going in a circle
       seenSets.add(S.join(','));
     }
 
-    // the next best per slot: the best other item in that slot's last Batch (another suffix of the same item isn't)
+    // the next best per slot: the best other item in that slot's last Batch (another suffix or enchant of the same item isn't)
     const runners = Array.from({ length: 17 }, () => null);
     for (const grp of groups) {
       if (grp.set) continue;
-      const r = await rank(S, grp.cands(S), { round, batch: groups.indexOf(grp) + 1, of: groups.length, slots: grp.slots, set: '' });
+      const label = { round, batch: groups.indexOf(grp) + 1, of: groups.length, slots: grp.slots, set: '' };
+      const r = await rank(S, await grp.cands(S, label), label);
       if (!r) continue;
       for (const n of grp.slots) {
         if (!S[n]) continue;
-        const row = r.rows.find(x => x.keys[n] && iid(x.keys[n]) !== iid(S[n]) && (n !== 15 || x.keys[14] === S[14]));
+        // a row the search checked on its own counts with the check's numbers (an unbiased second look); an unchecked
+        // row above the set (the Batch's top rows are biased up) only when no row before it counts
+        let row = null, ck = null, best = -Infinity;
+        for (const x of r.rows) {
+          if (!(x.keys[n] && iid(x.keys[n]) !== iid(S[n]) && (n !== 15 || x.keys[14] === S[14]))) continue;
+          const c2 = checked.get(S.join(',') + '|' + x.keys.join(',')), raw = x.avg - r.base;
+          if (!c2 && raw > 0 && row) continue;
+          const d = c2 ? c2.d : raw;
+          if (d > best) { best = d; row = x; ck = c2 || null; }
+        }
         if (!row) continue;
-        runners[n] = { id: iid(row.keys[n]), rs: rsOf(row.keys[n]), d: row.avg - r.base, err: row.err };
+        // held: the check kept your item over it (it didn't clear its bar, m)
+        runners[n] = Object.assign({ id: iid(row.keys[n]), rs: sfx(row.keys[n]), d: ck ? ck.d : row.avg - r.base, err: ck ? ck.err : row.err },
+          ck && !ck.pass ? { held: true, m: ck.m } : {});
         if (n === 14 && twoHand(row.keys[14])) runners[n].two = true; // and nothing in the off hand
-        else if (n === 14 && row.keys[15] && row.keys[15] !== S[15]) Object.assign(runners[n], { with: iid(row.keys[15]), withRs: rsOf(row.keys[15]) });
+        else if (n === 14 && row.keys[15] && row.keys[15] !== S[15]) Object.assign(runners[n], { with: iid(row.keys[15]), withRs: sfx(row.keys[15]) });
       }
     }
 
@@ -1375,8 +1672,14 @@
     check();
     const link = await linkTo(s, fitImbues(player, gearOf(S)), gearOf(S)).catch(() => '');
 
-    // names and icons by item ID, and the suffixes' names ("of the Owl")
+    // names and icons by item ID, the suffixes' names ("of the Owl"), and each slot's enchant's name and spell, from its
+    // record for that kind of item (Superior Striking is a two-hander's Lesser Impact's effect too)
     const meta = {}, suffixes = {}, sources = {};
+    const encName = x => {
+      const it = x && x.enchant && db.items.get(x.id);
+      const en = it && ((db.enchantKinds.get(x.enchant) || []).find(r => fitsKind(r, it)) || db.enchants.get(x.enchant));
+      return en ? [en.name || '', Number(en.spellId) || 0, x.enchant] : null;
+    };
     const note = (id, rs) => {
       const it = id && db.items.get(id);
       if (it && !meta[id]) meta[id] = [it.name || '', it.icon || '', Number.isInteger(it.quality) ? it.quality : 4];
@@ -1387,11 +1690,14 @@
     const set = gearOf(S);
     set.forEach(x => x && note(x.id, x.randomSuffix));
     base.forEach(x => x && note(x.id, x.randomSuffix));
+    const enchants = { set: set.map(encName), base: base.map(encName) };
     runners.forEach(r => r && (note(r.id, r.rs), note(r.with, r.withRs)));
+    [...needs.map(x => x[0]), ...cleared].forEach(id => note(id));
     post({
-      op: 'result', job, set, twoHand: twoHand(S[14]), runners, meta, suffixes, v0: fB.avg, v: fS.avg, err: paired(fB.all, fS.all),
-      stats: { base: sB, set: sS }, rounds: round, batches, iterations, seed: simSeed, target: TARGET_PCT, batchTarget: pct, n0: fB.n, n: fS.n,
+      op: 'result', job, set, twoHand: twoHand(S[14]), runners, meta, suffixes, enchants, v0: fB.avg, v: fS.avg, err: paired(fB.all, fS.all),
+      stats: { base: sB, set: sS }, rounds: round, converged, batches, iterations, seed: simSeed, target: TARGET_PCT, batchTarget: pct, n0: fB.n, n: fS.n,
       race: player.race || '', missing, random, unknownWorn, failed: [...failed], link, poolSize, sources,
+      needs: needs.map(([id, p]) => [id, PROFESSIONS[p] || '']), cleared,
     });
   }
 
