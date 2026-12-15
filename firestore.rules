@@ -31,6 +31,13 @@ service cloud.firestore {
       return signedIn() && m.get('via', 'game') == 'invite' && m.status == 'member';
     }
     function hasAccess() { return isWebmaster() || inGuild() || isGuest(); }
+    // Raider or higher in the game (the claim raid: the Worker's RAIDER_RANK, rank 2 unless set), an officer or the guild
+    // leader, or the webmaster: sees the calendar's Raiders-only events. A sign-in from before the claim (gc 1) only
+    // counts officers and the leader.
+    function isRaider() {
+      return isWebmaster() || (inGuild() && (request.auth.token.get('raid', false) == true
+        || request.auth.token.get('bis', 'member') in ['owner', 'officer']));
+    }
 
     match /site/config {
       allow read: if signedIn();
@@ -168,10 +175,28 @@ service cloud.firestore {
         allow delete: if (signedIn() && cid.matches(request.auth.uid + '_.*')) || isOfficer();
       }
 
-      // Guild calendar: the leader and officers plan events, everyone in the guild sees them.
+      // Raiders-only events: an event, and its sign-ups, soft reserves and raid groups, carry raiders (true: only Raiders see
+      // it, see isRaider). The others only get what has raiders == false: the site asks for exactly that (a query with
+      // where raiders == false), as Firestore refuses a query that could return a document they may not read.
+      function eventDoc(eid) { return /databases/$(database)/documents/guilds/$(gid)/events/$(eid); }
+      function sees(d) { return isRaider() || d.raiders == false; }
+      // one document: also one that isn't there (resource null), as the Discord bot reads a sign-up before the first one;
+      // a query only with what sees() allows (others ask for raiders == false)
+      function seesOne() { return resource == null || sees(resource.data); }
+      // raiders as its event has it (an event without it: false)
+      function sameRaiders(d, eid) { return d.get('raiders', false) == get(eventDoc(eid)).data.get('raiders', false); }
+      // officers: set raiders to what its event says, nothing else (an event switched to or from Raiders only, or a
+      // document from before Raiders-only events)
+      function raidersFix(eid) {
+        return isOfficer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['raiders'])
+          && request.resource.data.raiders == get(eventDoc(eid)).data.get('raiders', false);
+      }
+
+      // Guild calendar: the leader and officers plan events, everyone in the guild sees them (Raiders-only ones: Raiders).
       match /events/{eid} {
         function eventFields(d) {
-          return d.keys().hasOnly(['title', 'type', 'start', 'dur', 'notes', 'signup', 'size', 'tanks', 'healers', 'close', 'sr', 'hr', 'by', 'at'])
+          return d.keys().hasOnly(['title', 'type', 'start', 'dur', 'notes', 'signup', 'size', 'tanks', 'healers', 'close', 'sr', 'hr', 'raiders', 'by', 'at'])
+            && d.raiders is bool
             && validName(d.title, 60) && d.type in ['raid', 'dungeon', 'pvp', 'boss', 'meeting', 'other']
             && d.start is number && d.dur is number && d.dur > 0 && d.dur <= 1440
             && d.notes is string && d.notes.size() <= 1000 && d.signup is bool
@@ -182,7 +207,8 @@ service cloud.firestore {
             && (!('sr' in d) || (d.sr is int && d.sr >= 0 && d.sr <= 3))
             && (!('hr' in d) || (d.hr is list && d.hr.size() <= 50));
         }
-        allow read: if isMember() || isBot();
+        allow get: if isBot() || (isMember() && seesOne());
+        allow list: if isBot() || (isMember() && sees(resource.data));
         allow create, update: if isOfficer() && eventFields(request.resource.data);
         allow delete: if isOfficer();
       }
@@ -200,24 +226,28 @@ service cloud.firestore {
             || (d.at > request.time.toMillis() - 600000 && d.at < request.time.toMillis() + 600000));
         }
         function signupFields(d) {
-          return d.keys().hasOnly(['eid', 'uid', 'name', 'charId', 'char', 'cls', 'spec', 'role', 'status', 'note', 'pick', 'at'])
+          return d.keys().hasOnly(['eid', 'uid', 'name', 'charId', 'char', 'cls', 'spec', 'role', 'status', 'note', 'pick', 'raiders', 'at'])
             && d.eid is string && sid == d.eid + '_' + d.uid
-            && exists(/databases/$(database)/documents/guilds/$(gid)/events/$(d.eid))
+            && exists(eventDoc(d.eid)) && sameRaiders(d, d.eid)
             && validName(d.name, 40) && validName(d.char, 40)
             && d.status in ['yes', 'late', 'maybe', 'bench', 'no'] && d.role in ['tank', 'healer', 'dps']
             && d.note is string && d.note.size() <= 80 && d.pick in ['', 'confirmed', 'bench', 'noshow'];
         }
-        allow read: if isMember() || isBot();
-        // your own sign-up; you can't pick yourself, only clear the officers' pick
+        allow get: if isBot() || (isMember() && seesOne());
+        allow list: if isBot() || (isMember() && sees(resource.data));
+        // your own sign-up; you can't pick yourself, only clear the officers' pick; a Raiders-only event only as a Raider
         allow create: if isMember() && request.resource.data.uid == request.auth.uid
           && signupFields(request.resource.data) && request.resource.data.pick == ''
+          && (isRaider() || request.resource.data.get('raiders', false) == false)
           && stillOpen(request.resource.data) && fairAt(request.resource.data);
-        allow update: if signupFields(request.resource.data) && (
+        allow update: if (signupFields(request.resource.data) && (
           (isMember() && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid
             && request.resource.data.pick in [resource.data.pick, '']
+            && (isRaider() || request.resource.data.get('raiders', false) == false)
             && stillOpen(request.resource.data) && fairAt(request.resource.data))
           // officers only change the pick
-          || (isOfficer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pick'])));
+          || (isOfficer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pick']))))
+          || raidersFix(resource.data.eid);
         allow delete: if (signedIn() && resource.data.uid == request.auth.uid) || isOfficer();
       }
 
@@ -226,7 +256,7 @@ service cloud.firestore {
       // hard reserves. Officers only take items off. You can always delete yours (leaving the guild deletes it).
       match /reserves/{sid} {
         function reserveFields(d) {
-          return d.keys().hasOnly(['eid', 'uid', 'name', 'char', 'cls', 'items', 'at'])
+          return d.keys().hasOnly(['eid', 'uid', 'name', 'char', 'cls', 'items', 'raiders', 'at'])
             && d.eid is string && sid == d.eid + '_' + d.uid
             && validName(d.name, 40) && validName(d.char, 40) && d.cls is string && d.cls.size() <= 20
             && d.items is list && d.items.size() >= 1 && d.items.size() <= 3 && d.at is number;
@@ -235,28 +265,32 @@ service cloud.firestore {
           let ev = get(/databases/$(database)/documents/guilds/$(gid)/events/$(d.eid)).data;
           let su = /databases/$(database)/documents/guilds/$(gid)/signups/$(sid);
           return isMember() && d.uid == request.auth.uid
+            && d.get('raiders', false) == ev.get('raiders', false) && (isRaider() || ev.get('raiders', false) == false)
             && request.time.toMillis() < ev.start - ev.get('close', 0) * 3600000
             && (d.items.size() <= ev.get('sr', 0) || (!('sr' in ev) && ev.type == 'raid' && d.items.size() <= 2))
             && !d.items.hasAny(ev.get('hr', []))
             && exists(su) && get(su).data.status in ['yes', 'late', 'bench'];
         }
-        allow read: if isMember();
+        allow get: if isMember() && seesOne();
+        allow list: if isMember() && sees(resource.data);
         allow create: if reserveFields(request.resource.data) && ownReserve(request.resource.data);
-        allow update: if reserveFields(request.resource.data) && (
+        allow update: if (reserveFields(request.resource.data) && (
           (resource.data.uid == request.auth.uid && ownReserve(request.resource.data))
           || (isOfficer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['items', 'at'])
-            && resource.data.items.hasAll(request.resource.data.items)));
+            && resource.data.items.hasAll(request.resource.data.items))))
+          || raidersFix(resource.data.eid);
         allow delete: if (signedIn() && resource.data.uid == request.auth.uid) || isOfficer();
       }
 
       // Raid groups for an event, made by the officers. Document id: the event's id. groups: uid to group 1-8; pub: members see them.
       match /comps/{eid} {
-        allow read: if isMember();
+        allow get: if isMember() && seesOne();
+        allow list: if isMember() && sees(resource.data);
         allow create, update: if isOfficer()
-          && request.resource.data.keys().hasOnly(['groups', 'pub', 'by', 'at'])
+          && request.resource.data.keys().hasOnly(['groups', 'pub', 'raiders', 'by', 'at'])
           && request.resource.data.groups is map && request.resource.data.groups.size() <= 40
           && request.resource.data.pub is bool
-          && exists(/databases/$(database)/documents/guilds/$(gid)/events/$(eid));
+          && exists(eventDoc(eid)) && sameRaiders(request.resource.data, eid);
         allow delete: if isOfficer();
       }
 
@@ -270,14 +304,14 @@ service cloud.firestore {
         allow delete: if (signedIn() && u == request.auth.uid) || isOfficer();
       }
       // The Discord bot (tools/bnet-worker.js). bot/config: its settings (/bisbound-setup in Discord), which members see;
-      // bot/hook: the webhook it posts with, only for the bot. dposts/{eventId}: its post of each event.
+      // bot/hook and bot/rhook: the webhooks it posts with (the channel for everyone, the Raider channel), only for the
+      // bot. dposts/{eventId}: its post of each event, only for the bot.
       match /bot/{doc} {
         allow read: if isBot() || (doc == 'config' && isMember());
         allow write: if isBot();
       }
       match /dposts/{eid} {
-        allow read: if isMember() || isBot();
-        allow write: if isBot();
+        allow read, write: if isBot();
       }
       // A Discord account linked to a player. Document id: the Discord account's id. Only the bot writes them (after the
       // player confirmed it on the site); you see and remove your own, officers remove anyone's.

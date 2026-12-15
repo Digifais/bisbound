@@ -267,6 +267,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--g
 .chip.rare { color: #ffb0ff; border-color: rgba(255, 140, 255, .3); }
 .chip.webmaster { color: #d9a4ff; border-color: rgba(176, 72, 248, .55); } /* epic purple, like the name */
 .chip.grank { color: #ffb36b; border-color: rgba(255, 150, 70, .4); } /* a rank the guild named in the game (Raider) */
+.raidmark { display: inline-block; font: 700 0.625rem/1 system-ui, sans-serif; font-style: normal; color: #ffb36b; border: 1px solid rgba(255, 150, 70, .5); border-radius: 3px; padding: 1px 3px; margin-left: 4px; vertical-align: 1px; } /* a Raiders-only event */
+.ranknote p { margin: 0 0 0.5rem; }
 .chip.quest { color: var(--gold); border-color: rgba(255, 209, 0, .3); }
 .chip.ex { color: #ff8b7a; border-color: rgba(255, 100, 80, .3); }
 .chip.wing { color: #9fd3ff; border-color: rgba(120, 190, 255, .3); }

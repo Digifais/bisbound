@@ -64,7 +64,9 @@
   // The guild's rank names in the game, by rank number (0: the guild master). Blizzard's API only gives the number, so
   // the names are here. On the roster a member whose best character in the guild has one of these ranks shows it in
   // place of Member (officers and the guild leader keep theirs). The rank comes with a character's Battle.net data.
-  const GAME_RANKS = { 2: 'Raider' };
+  const RAIDER_RANK = 2; // as the Worker's RAIDER_RANK: ranks up to this one see Raiders-only events (raiderNow)
+  const GAME_RANKS = { [RAIDER_RANK]: 'Raider' };
+  const RAID_MARK = ' <i class="raidmark" title="Raiders only">R</i>'; // a Raiders-only event, in the calendar
   // The one guild this site is for, and the webmaster, who is always in (firebase-config.js). Without SITE_GUILD the site is open.
   const SITE = typeof SITE_GUILD !== 'undefined' && SITE_GUILD && SITE_GUILD.name ? SITE_GUILD : null;
   const WEBMASTER_UID = typeof WEBMASTER !== 'undefined' ? WEBMASTER : null;
@@ -2172,7 +2174,9 @@
   }
 
   /* ================= guild ================= */
-  const G = { gid: null, guild: null, me: null, members: [], cards: [], events: [], signups: [], away: {}, comps: {}, reserves: [], discord: null, dlinks: [], invite: null, approved: false, officer: false, removed: false, loading: false, publishSoon: false, wait: new Set() };
+  // raider: this sign-in sees Raiders-only events (raiderNow), so its queries ask for everything; noRaider: Firestore
+  // said otherwise (a sign-in about to expire, say), so they ask for raiders == false until the guild loads again
+  const G = { gid: null, guild: null, me: null, members: [], cards: [], events: [], signups: [], away: {}, comps: {}, reserves: [], discord: null, dlinks: [], invite: null, approved: false, officer: false, raider: false, noRaider: false, removed: false, loading: false, publishSoon: false, wait: new Set() };
   // Still finding out who you are or what your guild has: show "Loading…" rather than a signed-out or empty screen for a moment.
   const guildPending = () => cloudReady && (cloud.loading || G.loading || (!!cloud.user && cloud.siteGid === undefined) || (!!G.gid && !G.me && !G.removed) || G.wait.size > 0);
   const LOADING_GUILD = '<section class="frame"><div class="frame-title">Guild</div><p>Loading your guild…</p></section>';
@@ -2426,6 +2430,9 @@
     const t = Number(card.updatedAt) || 0;
     return t ? `<span title="${esc(new Date(t).toLocaleString('en-GB'))}">${what}${card.by === 'roster' ? ' from Battle.net' : ''} ${ago(t)}</span>` : '';
   }
+  // Sees Raiders-only events, as far as the roster knows: an officer, the leader or the webmaster, or a member whose best
+  // character is a Raider or higher (from Battle.net). For attendance only: firestore.rules decide who sees what.
+  const raiderMember = m => ['officer', 'owner', 'webmaster'].includes(m.status) || (m.status === 'member' && (r => r != null && r <= RAIDER_RANK)(bestRank(m.uid)));
   // A player's best rank in the guild in the game (the lowest number) among their characters on the roster; null if none is known
   const bestRank = id => G.cards.reduce((r, x) => (x.uid === id && Number.isInteger(x.rank) && (r == null || x.rank < r) ? x.rank : r), null);
   // the name of that rank when the roster names it (GAME_RANKS), for a member: officers and the guild leader keep theirs
@@ -2699,7 +2706,7 @@
   function attendance() {
     const now = Date.now(), min = Math.floor(now / 60e3);
     const m0 = attMemo;
-    if (m0 && m0.ev === G.events && m0.su === G.signups && m0.mem === G.members && m0.away === G.away && m0.min === min) return m0.map;
+    if (m0 && m0.ev === G.events && m0.su === G.signups && m0.mem === G.members && m0.away === G.away && m0.cards === G.cards && m0.min === min) return m0.map;
     const map = new Map(), members = G.members.filter(m => approvedStatus(m.status));
     const past = G.events.filter(e => e.type === 'raid' && e.signup && evEnd(e) < now).sort((a, b) => b.start - a.start);
     for (const e of past) {
@@ -2709,16 +2716,18 @@
       for (const b of lu.bench) where.set(b.x.uid, 'bench');
       for (const x of lu.tent) where.set(x.uid, 'tent');
       for (const a of lu.absent) where.set(a.x ? a.x.uid : a.m.uid, 'absent');
+      const signed = e.raiders ? new Set(G.signups.filter(x => x.eid === e.id).map(x => x.uid)) : null;
       for (const m of members) {
         const w = where.get(m.uid);
         if (!w && e.start < msOf(m.joinedAt)) continue; // before they joined
+        if (signed && !signed.has(m.uid) && !raiderMember(m)) continue; // a Raiders-only raid they couldn't see (away or not)
         const t = map.get(m.uid) || { n: 0, raid: 0, bench: 0, noshow: 0, tent: 0, absent: 0, none: 0 };
         if (t.n >= ATT_N) continue;
         t.n++; t[w || 'none']++;
         map.set(m.uid, t);
       }
     }
-    attMemo = { ev: G.events, su: G.signups, mem: G.members, away: G.away, min, map };
+    attMemo = { ev: G.events, su: G.signups, mem: G.members, away: G.away, cards: G.cards, min, map };
     return map;
   }
   function attTitle(t) {
@@ -2766,7 +2775,7 @@
       const k = ymd(d);
       cells += `<div class="cday ${d.getMonth() !== cal.m ? 'out' : ''} ${k === todayK ? 'today' : ''}">
         <div class="cdhead"><span class="cdnum">${d.getDate()}</span>${G.officer && k >= todayK ? `<button class="cdadd" data-act="evnew" data-date="${k}" title="New event on ${esc(fmtDay(d))}" aria-label="New event on ${esc(fmtDay(d))}">＋</button>` : ''}</div>
-        ${(byDay.get(k) || []).map(e => `<button class="evchip ${UI.ev === e.id ? 'sel' : ''} ${evEnd(e) < Date.now() ? 'done' : ''}" style="${evStyle(e)}" data-act="evopen" data-id="${esc(e.id)}" title="${esc(fmtTime(e.start))} ${esc(e.title)} (${esc(evType(e))})"><time>${esc(fmtTime(e.start))}</time> <span>${esc(e.title)}</span>${myMark(e)}</button>`).join('')}
+        ${(byDay.get(k) || []).map(e => `<button class="evchip ${UI.ev === e.id ? 'sel' : ''} ${evEnd(e) < Date.now() ? 'done' : ''}" style="${evStyle(e)}" data-act="evopen" data-id="${esc(e.id)}" title="${esc(fmtTime(e.start))} ${esc(e.title)} (${esc(evType(e))}${e.raiders ? ', Raiders only' : ''})"><time>${esc(fmtTime(e.start))}</time>${e.raiders ? RAID_MARK : ''} <span>${esc(e.title)}</span>${myMark(e)}</button>`).join('')}
       </div>`;
     }
     const isNow = cal.y === now.getFullYear() && cal.m === now.getMonth();
@@ -2817,10 +2826,16 @@
         <div class="calgrid">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => `<div class="cdow">${d}</div>`).join('')}${cells}</div>
         <div class="calkey">${Object.values(EV_TYPES).map(t => `<span style="--ev:${t.color}">${esc(t.name)}</span>`).join('')}</div>
       </section>
-      <div class="calside">${UI.edit && G.officer ? renderEventForm() : renderUpcoming() + renderAway()}</div>
+      <div class="calside">${UI.edit && G.officer ? renderEventForm() : rankNote() + renderUpcoming() + renderAway()}</div>
     </div>`;
   }
 
+  // Members whose sign-in is from before Raiders-only events: a Raider sees them after signing in once more.
+  function rankNote() {
+    if (!rankUnknown()) return '';
+    return `<section class="frame ranknote"><p>The calendar has events for ${esc(GAME_RANKS[RAIDER_RANK])}s now. Are you one in the game? Sign in again once, so BiSbound sees your rank.</p>
+      <div class="row">${BNET_SIGNIN()}</div></section>`;
+  }
   function renderUpcoming() {
     const up = G.events.filter(e => evEnd(e) > Date.now()).sort((a, b) => a.start - b.start).slice(0, 12);
     return `<section class="frame">
@@ -2830,7 +2845,7 @@
         const d = new Date(e.start);
         return `<button class="evrow" style="${evStyle(e)}" data-act="evopen" data-id="${esc(e.id)}">
           <span class="evdate"><b>${d.getDate()}</b><small>${esc(d.toLocaleDateString('en-GB', { month: 'short' }))}</small></span>
-          <span class="evmain"><b>${esc(e.title)}</b><small>${esc(evType(e))} · ${esc(d.toLocaleDateString('en-GB', { weekday: 'short' }))} ${esc(fmtTime(e.start))}${e.start <= Date.now() ? ' · now' : ''}</small></span>
+          <span class="evmain"><b>${esc(e.title)}${e.raiders ? RAID_MARK : ''}</b><small>${esc(evType(e))} · ${esc(d.toLocaleDateString('en-GB', { weekday: 'short' }))} ${esc(fmtTime(e.start))}${e.start <= Date.now() ? ' · now' : ''}</small></span>
           ${e.signup ? `<span class="sustat st-${st ? st.k : op ? 'none' : 'closed'}">${st ? esc(st.label) : op ? 'Sign up' : 'Closed'}</span>` : '<span></span>'}
         </button>`;
       }).join('') : `<p class="empty-note">${G.officer ? 'Click ＋ on a day, or New event, to plan a raid or anything else.' : 'Your guild leader and officers add raids and other events here.'}</p>`}
@@ -2907,7 +2922,7 @@
         ${lu.none.length && open ? `<div class="sugroup"><h3 class="sub-h">No answer yet <small>${lu.none.length}</small></h3><p class="noans">${lu.none.map(esc).join(', ')}</p></div>` : ''}
       </div>`;
     return `<section class="frame evd" style="${evStyle(e)}">
-      <div class="frame-title">${esc(e.title)}<small>${esc(evType(e))} · ${esc(fmtDay(e.start))} · ${esc(fmtTime(e.start))}–${esc(fmtTime(evEnd(e)))}</small></div>
+      <div class="frame-title">${esc(e.title)}${e.raiders ? ` <span class="chip grank" title="Only ${esc(GAME_RANKS[RAIDER_RANK])}s and higher in the game, and officers, see this event">Raiders only</span>` : ''}<small>${esc(evType(e))} · ${esc(fmtDay(e.start))} · ${esc(fmtTime(e.start))}–${esc(fmtTime(evEnd(e)))}</small></div>
       <div class="row evtools"><button class="btn dark sm" data-act="evclose">← Calendar</button>
         ${G.officer ? `<span class="spacer"></span><button class="btn dark sm" data-act="evedit" data-id="${esc(e.id)}">Edit</button><button class="btn dark sm" data-act="evdelete" data-id="${esc(e.id)}">Cancel event</button>` : ''}</div>
       ${e.notes ? `<p class="evnotes">${esc(e.notes)}</p>` : ''}
@@ -3294,7 +3309,7 @@
     const ed = UI.edit;
     const e = ed.id ? G.events.find(x => x.id === ed.id) : null;
     const v = e ? { ...e, date: ymd(new Date(e.start)), time: fmtTime(e.start) }
-      : { type: 'raid', title: '', date: ed.date, time: '20:00', dur: 180, notes: '', signup: true, size: 0, tanks: 0, healers: 0, close: 0, sr: 2 };
+      : { type: 'raid', title: '', date: ed.date, time: '20:00', dur: 180, notes: '', signup: true, raiders: false, size: 0, tanks: 0, healers: 0, close: 0, sr: 2 };
     const durs = [60, 90, 120, 150, 180, 210, 240, 300, 360];
     if (!durs.includes(v.dur)) durs.push(v.dur);
     const sizes = [0, 5, 10, 20, 25, 40];
@@ -3311,6 +3326,7 @@
         ${e ? '<span></span>' : `<label>Repeat<select name="repeat"><option value="1">Just once</option>${[2, 3, 4, 6, 8, 12].map(n => `<option value="${n}">Weekly, ${n} times</option>`).join('')}</select></label>`}
         <label class="full">Notes<textarea name="notes" maxlength="1000" placeholder="Optional: where to meet, what to bring, loot rules…">${esc(v.notes)}</textarea></label>
         <label class="full tickrow"><input type="checkbox" name="signup" ${v.signup ? 'checked' : ''}> Members sign up for this event</label>
+        <label class="full tickrow"><input type="checkbox" name="raiders" ${v.raiders ? 'checked' : ''}> Raiders only: only ${esc(GAME_RANKS[RAIDER_RANK])}s and higher in the game (and officers) see it and can sign up${G.discord && G.discord.on ? `. In Discord it goes ${G.discord.rchannel ? `in <b>#${esc(G.discord.rchName || 'the Raider channel')}</b>` : 'nowhere until someone runs <b>/bisbound-setup raiders:True</b> in a channel for Raiders'}` : ''}</label>
         <label>Group size<select name="size">${sizes.map(n => `<option value="${n}" ${v.size === n ? 'selected' : ''}>${n ? `${n} players` : 'No limit'}</option>`).join('')}</select></label>
         <label>Sign-ups close<select name="close">${CLOSE_OPTS.map(h => `<option value="${h}" ${(Number(v.close) || 0) === h ? 'selected' : ''}>${esc(upFirst(closeLabel(h)))}</option>`).join('')}</select></label>
         <label>Tank spots<input type="number" name="tanks" min="0" max="20" value="${Number(v.tanks) || 0}"></label>
@@ -3370,6 +3386,7 @@
     ];
     return `<section class="frame">${head}
       <p>${d.on ? `Posting events in <b>#${esc(d.chName || 'a channel')}</b>, two weeks ahead` : 'Not posting events: turned off'}${d.by ? ` (set up by ${esc(d.by)}${d.at ? `, ${day(d.at)}` : ''})` : ''}.</p>
+      ${d.on ? `<p>${d.rchannel ? `Raiders-only events go in <b>#${esc(d.rchName || 'a channel')}</b>${d.rrole ? ', mentioning a role' : ''}: make sure only Raiders and officers can see that channel in Discord.` : 'Raiders-only events aren\'t posted in Discord: run <b>/bisbound-setup raiders:True</b> in a channel only Raiders and officers can see.'}</p>` : ''}
       ${d.on ? `<p class="fineprint">${how.join('; ').replace(/^./, c => c.toUpperCase())}. Change it with <b>/bisbound-setup</b> in Discord (needs Manage Server).</p>` : '<p class="fineprint">Start it again with <b>/bisbound-setup</b> in Discord.</p>'}
       <p>${linked.size ? `${members.filter(m => linked.has(m.uid)).length} of ${plural(members.length, 'member')} linked their Discord account.` : 'No one linked their Discord account yet: the first sign-up button they click asks for it.'}</p>
       ${not.length && linked.size ? `<details data-fold="dnot"${UI.folds.has('dnot') ? ' open' : ''}><summary>Not linked (${not.length})</summary><p class="fineprint">${not.map(esc).join(', ')}</p></details>` : ''}
@@ -4216,6 +4233,7 @@
         size: clampInt(data.size, 0, 100), tanks: clampInt(data.tanks, 0, 20), healers: clampInt(data.healers, 0, 20),
         close: CLOSE_OPTS.includes(Number(data.close)) ? Number(data.close) : 0,
         sr: [0, 1, 2, 3].includes(Number(data.sr)) ? Number(data.sr) : 0,
+        raiders: !!data.raiders,
         ...(old && hrOf(old).length ? { hr: hrOf(old) } : {}), // the hard reserves stay
         by: (old && old.by) || uid(), at: Date.now(),
       };
@@ -4229,6 +4247,8 @@
           ids.push(r.id);
           await fb.fsM.setDoc(r, { ...base, start: new Date(y, mo - 1, d + 7 * k, h, mi || 0).getTime() }); // local time, also across summer time
         }
+        // switched to or from Raiders only: its sign-ups, reserves and groups follow, so only Raiders see them (or everyone)
+        if (old && old.raiders !== base.raiders) await raidersOf(id, base.raiders);
         discordSync(ids);
         Object.assign(UI, { edit: null, ev: firstId, cal: { y, m: mo - 1 } });
         toast(id ? 'Event saved' : times > 1 ? `${times} weekly events added` : 'Event added');
@@ -4793,6 +4813,8 @@
       if (cloud.user && cloud.user.uid === user.uid) cloud.claims = {};
     }
     autoJoin();
+    G.noRaider = false; // a new sign-in: Raider or not, try again
+    if (G.approved && G.me && raiderNow() !== G.raider) listenApproved(true);
     if (hasAccess() && (dirty.size || bnetDirty.size || profileDirty)) queuePush();
     houseWhenReady();
     render();
@@ -4823,6 +4845,18 @@
     if (!c || c.guild !== SITE.name || !(Date.now() - cloud.authAt < RECHECK_MS)) return null;
     return ['owner', 'officer', 'member'].includes(c.bis) ? c.bis : 'member';
   }
+  // Raider or higher in the game (the sign-in's raid), an officer or the guild leader, or the webmaster: sees the
+  // Raiders-only events, as firestore.rules isRaider(). Everyone else asks Firestore only for what has raiders == false.
+  function raiderNow() {
+    if (!cloud.user) return false;
+    if (cloud.user.uid === WEBMASTER_UID) return true;
+    const c = cloud.claims;
+    if (!SITE || !c || c.guild !== SITE.name || !(Date.now() - cloud.authAt < RECHECK_MS)) return false;
+    return c.raid === true || c.bis === 'owner' || c.bis === 'officer';
+  }
+  // A sign-in from before Raiders-only events (gc 1) doesn't say whether a member is a Raider: signing in again does.
+  const rankUnknown = () => !!(cloud.user && cloud.user.uid !== WEBMASTER_UID && cloud.claims && SITE && cloud.claims.guild === SITE.name
+    && cloud.claims.bis === 'member' && !(Number(cloud.claims.gc) >= 2) && G.me && (G.me.via || 'game') === 'game');
   // In the guild in the game: join the site's guild by yourself, and keep your status in step with your rank.
   function autoJoin() {
     if (!fb || !cloud.user || !G.gid || G.gid !== cloud.siteGid || !G.meKnown || G.joining || UI.deleting) return;
@@ -4839,7 +4873,7 @@
   function setGuild(gid) {
     if (gid === G.gid && (gid || !G.removed)) return;
     stopAll(gsubs); stopAll(gApprovedSubs);
-    Object.assign(G, { gid, guild: null, me: null, meKnown: false, members: [], cards: [], events: [], signups: [], away: {}, comps: {}, reserves: [], invite: null, approved: false, officer: false, removed: false, publishSoon: false, wait: new Set() });
+    Object.assign(G, { gid, guild: null, me: null, meKnown: false, members: [], cards: [], events: [], signups: [], away: {}, comps: {}, reserves: [], invite: null, approved: false, officer: false, raider: false, noRaider: false, removed: false, publishSoon: false, wait: new Set() });
     if (!gid || !fb || !cloud.user) return;
     G.wait.add('guild');
     gsubs.push(fb.fsM.onSnapshot(ref('guilds', gid), s => { G.wait.delete('guild'); G.guild = s.exists() ? s.data() : null; render(); }, () => { G.wait.delete('guild'); render(); }));
@@ -4865,40 +4899,84 @@
     G.approved = approvedStatus(G.me.status);
     G.officer = ['officer', 'owner', 'webmaster'].includes(G.me.status);
     // an officer's status changing (leader to officer, or to webmaster) restarts them too: the invite code's listener
-    // was refused while the old status no longer matched the sign-in's rank
-    if (G.approved !== wasApproved || G.officer !== wasOfficer || (G.officer && G.me.status !== wasStatus)) {
-      stopAll(gApprovedSubs);
-      G.members = []; G.cards = []; G.events = []; G.signups = []; G.away = {}; G.comps = {}; G.reserves = []; G.discord = null; G.dlinks = []; G.invite = null;
-      const LISTS = ['members', 'chars', 'events', 'signups'];
-      LISTS.forEach(k => G.wait.delete(k));
-      if (G.approved) {
-        const gid = G.gid;
-        LISTS.forEach(k => G.wait.add(k));
-        const failed = k => () => { G.wait.delete(k); render(); };
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'members'), s => { G.wait.delete('members'); G.members = s.docs.map(d => ({ uid: d.id, ...d.data() })); render(); }, failed('members')));
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'chars'), s => {
-          G.wait.delete('chars');
-          G.cards = s.docs.map(d => d.data()).filter(x => x && x.uid);
-          publishWhenReady(); // compare with what the guild already has
-          render();
-        }, failed('chars')));
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'events'), s => { G.wait.delete('events'); G.events = s.docs.map(d => ({ ...d.data(), id: d.id })).filter(e => typeof e.start === 'number' && typeof e.dur === 'number'); render(); }, failed('events')));
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'signups'), s => { G.wait.delete('signups'); G.signups = s.docs.map(d => d.data()).filter(x => x && x.eid && x.uid); render(); }, failed('signups')));
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'comps'), s => { G.comps = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); render(); }, () => {}));
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'reserves'), s => {
-          G.reserves = s.docs.map(d => d.data()).filter(x => x && x.eid && x.uid && Array.isArray(x.items)).map(x => ({ ...x, items: x.items.map(Number).filter(Number.isInteger) }));
-          render();
-        }, () => {}));
-        gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'away'), s => { G.away = Object.fromEntries(s.docs.map(d => [d.id, cleanAway(d.data())])); render(); }, () => {}));
-        // the Discord bot: its settings, and the linked Discord accounts (yours; officers see everyone's)
-        gApprovedSubs.push(fb.fsM.onSnapshot(ref('guilds', gid, 'bot', 'config'), s => { G.discord = s.exists() ? s.data() : null; render(); }, () => {}));
-        const dq = G.officer ? col('guilds', gid, 'dlinks') : fb.fsM.query(col('guilds', gid, 'dlinks'), fb.fsM.where('uid', '==', uid()));
-        gApprovedSubs.push(fb.fsM.onSnapshot(dq, s => { G.dlinks = s.docs.map(d => ({ ...d.data(), id: d.id })).filter(x => x && x.uid); renewDlink(); render(); }, () => {}));
-        if (G.officer) gApprovedSubs.push(fb.fsM.onSnapshot(ref('guilds', gid, 'secret', 'invite'), s => { G.invite = s.exists() ? s.data().code : null; render(); }, () => {}));
-        if (!wasApproved) G.publishSoon = true;
-      }
-    }
+    // was refused while the old status no longer matched the sign-in's rank; and so does becoming a Raider or not
+    if (G.approved !== wasApproved || G.officer !== wasOfficer || (G.officer && G.me.status !== wasStatus)
+      || (G.approved && (raiderNow() && !G.noRaider) !== G.raider)) listenApproved(wasApproved);
     render();
+  }
+  // The guild's lists, for an approved member. A Raider (raiderNow) gets everything; anyone else asks for the events,
+  // sign-ups, reserves and raid groups with raiders == false, the only ones firestore.rules lets them read.
+  let listenGen = 0;
+  function listenApproved(wasApproved) {
+    const gen = ++listenGen;
+    stopAll(gApprovedSubs);
+    G.members = []; G.cards = []; G.events = []; G.signups = []; G.away = {}; G.comps = {}; G.reserves = []; G.discord = null; G.dlinks = []; G.invite = null;
+    const LISTS = ['members', 'chars', 'events', 'signups'];
+    LISTS.forEach(k => G.wait.delete(k));
+    G.raider = G.approved && raiderNow() && !G.noRaider;
+    if (G.approved) {
+      const gid = G.gid;
+      LISTS.forEach(k => G.wait.add(k));
+      const failed = k => () => { G.wait.delete(k); render(); };
+      const only = c => (G.raider ? c : fb.fsM.query(c, fb.fsM.where('raiders', '==', false)));
+      // refused although the sign-in looked like a Raider's: ask again for what everyone sees
+      const lost = k => e => {
+        if (gen !== listenGen) return; // an answer for lists asked for before
+        if (G.raider && e && e.code === 'permission-denied') { G.noRaider = true; listenApproved(true); render(); } else failed(k)();
+      };
+      gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'members'), s => { G.wait.delete('members'); G.members = s.docs.map(d => ({ uid: d.id, ...d.data() })); render(); }, failed('members')));
+      gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'chars'), s => {
+        G.wait.delete('chars');
+        G.cards = s.docs.map(d => d.data()).filter(x => x && x.uid);
+        publishWhenReady(); // compare with what the guild already has
+        render();
+      }, failed('chars')));
+      gApprovedSubs.push(fb.fsM.onSnapshot(only(col('guilds', gid, 'events')), s => { G.wait.delete('events'); G.events = s.docs.map(d => ({ ...d.data(), id: d.id })).filter(e => typeof e.start === 'number' && typeof e.dur === 'number'); fixRaiders(); render(); }, lost('events')));
+      gApprovedSubs.push(fb.fsM.onSnapshot(only(col('guilds', gid, 'signups')), s => { G.wait.delete('signups'); G.signups = s.docs.map(d => d.data()).filter(x => x && x.eid && x.uid); fixRaiders(); render(); }, lost('signups')));
+      gApprovedSubs.push(fb.fsM.onSnapshot(only(col('guilds', gid, 'comps')), s => { G.comps = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); fixRaiders(); render(); }, lost('comps')));
+      gApprovedSubs.push(fb.fsM.onSnapshot(only(col('guilds', gid, 'reserves')), s => {
+        G.reserves = s.docs.map(d => d.data()).filter(x => x && x.eid && x.uid && Array.isArray(x.items)).map(x => ({ ...x, items: x.items.map(Number).filter(Number.isInteger) }));
+        fixRaiders();
+        render();
+      }, lost('reserves')));
+      gApprovedSubs.push(fb.fsM.onSnapshot(col('guilds', gid, 'away'), s => { G.away = Object.fromEntries(s.docs.map(d => [d.id, cleanAway(d.data())])); render(); }, () => {}));
+      // the Discord bot: its settings, and the linked Discord accounts (yours; officers see everyone's)
+      gApprovedSubs.push(fb.fsM.onSnapshot(ref('guilds', gid, 'bot', 'config'), s => { G.discord = s.exists() ? s.data() : null; render(); }, () => {}));
+      const dq = G.officer ? col('guilds', gid, 'dlinks') : fb.fsM.query(col('guilds', gid, 'dlinks'), fb.fsM.where('uid', '==', uid()));
+      gApprovedSubs.push(fb.fsM.onSnapshot(dq, s => { G.dlinks = s.docs.map(d => ({ ...d.data(), id: d.id })).filter(x => x && x.uid); renewDlink(); render(); }, () => {}));
+      if (G.officer) gApprovedSubs.push(fb.fsM.onSnapshot(ref('guilds', gid, 'secret', 'invite'), s => { G.invite = s.exists() ? s.data().code : null; render(); }, () => {}));
+      if (!wasApproved) G.publishSoon = true;
+    }
+  }
+  async function raidersOf(eid, v) {
+    const docs = [...G.signups.filter(x => x.eid === eid).map(x => ['signups', `${eid}_${x.uid}`]), ...G.reserves.filter(x => x.eid === eid).map(x => ['reserves', `${eid}_${x.uid}`]),
+      ...(G.comps[eid] ? [['comps', eid]] : [])];
+    for (const [k, id] of docs) await fb.fsM.setDoc(ref('guilds', G.gid, k, id), { raiders: v }, { merge: true }).catch(e => console.warn('raiders', k, (e && e.code) || e));
+  }
+  // Officers: give each sign-up, soft reserve and raid group the raiders its event has (and an event from before
+  // Raiders-only events raiders: false), so the others' queries (raiders == false) find exactly theirs. Runs as the
+  // lists come in; each document is tried once per page.
+  const raidersTried = new Set();
+  let raidersBusy = false;
+  async function fixRaiders() {
+    if (!G.officer || !G.raider || raidersBusy || G.wait.has('events') || !fb) return;
+    const want = new Map(G.events.map(e => [e.id, e.raiders === true]));
+    const jobs = [];
+    for (const e of G.events) if (typeof e.raiders !== 'boolean') jobs.push(['events', e.id, false]);
+    for (const x of G.signups) if (want.has(x.eid) && x.raiders !== want.get(x.eid)) jobs.push(['signups', `${x.eid}_${x.uid}`, want.get(x.eid)]);
+    for (const x of G.reserves) if (want.has(x.eid) && x.raiders !== want.get(x.eid)) jobs.push(['reserves', `${x.eid}_${x.uid}`, want.get(x.eid)]);
+    for (const [id, x] of Object.entries(G.comps)) if (want.has(id) && x.raiders !== want.get(id)) jobs.push(['comps', id, want.get(id)]);
+    const todo = jobs.filter(([k, id, v]) => !raidersTried.has(`${k}/${id}:${v}`));
+    if (!todo.length) return;
+    raidersBusy = true;
+    const gid = G.gid;
+    try {
+      for (const [k, id, v] of todo) {
+        raidersTried.add(`${k}/${id}:${v}`);
+        if (G.gid !== gid) break;
+        await fb.fsM.setDoc(ref('guilds', gid, k, id), { raiders: v }, { merge: true }).catch(e => console.warn('raiders', k, (e && e.code) || e));
+      }
+    } finally { raidersBusy = false; }
   }
 
   // the character itself, never the off-spec view; auto: the roster refresh may update it while you're away (Settings)
@@ -4995,7 +5073,7 @@
     const ok = new Set(signupsOf(e.id).map(x => x.uid));
     const clean = Object.fromEntries(Object.entries(groups).filter(([u, g]) => ok.has(u) && Number.isInteger(g) && g >= 1 && g <= 8));
     guildOp(async () => {
-      await fb.fsM.setDoc(ref('guilds', G.gid, 'comps', e.id), { groups: clean, pub: !!pub, by: uid(), at: Date.now() });
+      await fb.fsM.setDoc(ref('guilds', G.gid, 'comps', e.id), { groups: clean, pub: !!pub, raiders: e.raiders === true, by: uid(), at: Date.now() });
       if (msg) toast(msg);
     });
   }
@@ -5010,7 +5088,7 @@
     if (list.length > max) { toast(`You have ${max} reserves already: take one off first.`); render(); return; }
     const r = ref('guilds', G.gid, 'reserves', `${e.id}_${uid()}`);
     guildOp(async () => {
-      if (list.length) await fb.fsM.setDoc(r, { eid: e.id, uid: uid(), name: G.me.name, char: su.char, cls: su.cls, items: list, at: Date.now() });
+      if (list.length) await fb.fsM.setDoc(r, { eid: e.id, uid: uid(), name: G.me.name, char: su.char, cls: su.cls, items: list, raiders: e.raiders === true, at: Date.now() });
       else await fb.fsM.deleteDoc(r);
       if (msg) toast(msg);
     });
@@ -5035,7 +5113,7 @@
     const hr = [...new Set(list.map(Number).map(dropOf))].filter(id => ok.has(id)).slice(0, 50);
     const { id: eid, ...data } = e;
     guildOp(async () => {
-      await fb.fsM.setDoc(ref('guilds', G.gid, 'events', eid), { ...data, hr });
+      await fb.fsM.setDoc(ref('guilds', G.gid, 'events', eid), { ...data, raiders: data.raiders === true, hr });
       const set = new Set(hr);
       let off = 0;
       for (const r of G.reserves.filter(x => x.eid === eid && x.items.some(i => set.has(dropOf(i))))) {
@@ -5065,7 +5143,7 @@
     const sits = s => s !== 'no' && s !== 'maybe';
     const doc = {
       eid: ev.id, uid: uid(), name: G.me.name, charId, char: c.name, cls: c.cls, spec, role: (SPECS[`${c.cls}-${spec}`] || {}).role || 'dps',
-      status, note,
+      status, note, raiders: ev.raiders === true,
       // an officer's confirm or bench stays while you come (or sit out) with the same character and spec
       pick: was && was.pick && sits(was.status) && sits(status) && was.charId === charId && was.spec === spec ? was.pick : '',
       // your place in line stays while you keep coming, also with another character; (re)joining puts you at the end
@@ -5091,7 +5169,7 @@
       const changed = [];
       for (const e of G.events.filter(x => x.signup && suOpen(x) && from <= evDay(x) && evDay(x) <= to)) {
         const m = mySignup(e.id);
-        if (m && m.status !== 'no') { await fb.fsM.setDoc(ref('guilds', G.gid, 'signups', `${e.id}_${uid()}`), { ...m, status: 'no', pick: '', note: m.note || note || 'Away' }); changed.push(e.id); }
+        if (m && m.status !== 'no') { await fb.fsM.setDoc(ref('guilds', G.gid, 'signups', `${e.id}_${uid()}`), { ...m, status: 'no', pick: '', note: m.note || note || 'Away', raiders: e.raiders === true }); changed.push(e.id); }
       }
       discordSync(changed);
       toast(`Away ${esc(fmtRange({ from, to }))}`);

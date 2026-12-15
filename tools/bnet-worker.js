@@ -17,6 +17,8 @@
  *   GUILD_NAME, GUILD_REGION  optional: the one guild this site is for (default High Grade Slackers, eu)
  *   OFFICER_RANK              optional: in-game ranks up to this number are officers on the site (default 1: rank 0 is
  *                             the guild master, rank 1 the officers). Higher ranks are members.
+ *   RAIDER_RANK               optional: in-game ranks up to this number are Raiders (default 2): they see the calendar's
+ *                             Raiders-only events. Officers, the guild leader and the webmaster always do.
  *   DISCORD_APP_ID, DISCORD_PUBLIC_KEY   optional, for the Discord bot: the application's ID and public key (plain text)
  *   DISCORD_BOT_TOKEN         its bot's token (add it as a Secret)
  *   GITHUB_TOKEN              optional, for the guide check and the roster refresh: a GitHub fine-grained token for the bisbound repository
@@ -34,8 +36,9 @@
  *
  * Guild check: BiSbound is for one guild. At sign-in the worker looks up the guild of the account's WoW: Forever
  * characters in GUILD_REGION (the 10 highest), and the guild's roster for their rank. The sign-in token always carries
- * the claim gc: 1 (checked). For a member of the guild it also carries guild (the guild's name), bis (owner for rank 0,
- * officer up to OFFICER_RANK, member below) and gchar (that character's name); when Battle.net didn't answer, gerr
+ * the claim gc: 2 (checked; 1 before Raiders-only events). For a member of the guild it also carries guild (the guild's
+ * name), bis (owner for rank 0, officer up to OFFICER_RANK, member below), raid (true up to RAIDER_RANK: sees
+ * Raiders-only events) and gchar (that character's name); when Battle.net didn't answer, gerr
  * (profile: no WoW profile shared, blizzard: no answer). firestore.rules only lets in sign-ins with the guild's name, for
  * 14 days. Battle.net only sees a guild change after the player logs out of the game.
  * GET /guild?region=eu&name=first-last  →  { name, id, guild: { name, id }, rank, members } for one character: to check
@@ -94,13 +97,19 @@
  *   4. In the channel for events, type /bisbound-setup (needs Manage Server). Options: ping (a role to mention when an
  *      event is posted), reminder (hours before sign-ups close: mention the linked players who haven't answered; 0 is
  *      off, default 24), start (minutes before the start: mention the line-up; 0 off, default 30), off (stop posting).
+ *      Raiders-only events (the event form's switch) go in a channel of their own, which only Raiders and officers can
+ *      see in Discord: type /bisbound-setup raiders:True there (ping: the role to mention there, e.g. @Raider;
+ *      raiders:True off:True stops it). Without it, Raiders-only events aren't posted. When an event is switched to or
+ *      from Raiders only, its post moves to the other channel. Who may sign up is the in-game rank (firestore.rules),
+ *      not the Discord role: the channel only decides who sees the post.
  *   5. The Cron Trigger every 15 minutes (see Clean-up): it posts events 14 days ahead, closes sign-ups on the posts,
  *      sends the reminders and deletes them after the event.
  * POST /discord: what players click (Discord signs each request). GET /discord/register: step 3. From the site, with
  * the header Authorization: Bearer <Firebase ID token>: POST /discord/link { code } links the Discord account in a
  * "Link to BiSbound" button's code (the site's #dlink=<code>); without a code it renews the link after a sign-in.
  * POST /discord/sync { eids: [event ids] }: the site changed these events or their sign-ups (answers 202 at once).
- * Firestore, under guilds/{gid}: bot/config (settings; members can read it), bot/hook (the webhook: only the bot),
+ * Firestore, under guilds/{gid}: bot/config (settings; members can read it), bot/hook and bot/rhook (the webhooks of
+ * the channel for everyone and the Raider channel: only the bot),
  * dposts/{eid} (the post of each event) and dlinks/{Discord id} (whose BiSbound account: { uid, name, dname, claims,
  * seen }). The bot signs in as "svc-discord" (claim discord: true).
  */
@@ -546,7 +555,7 @@ async function callback(req, env, allowed) {
   try { gm = await guildCheck(env, list); } catch (e) { console.log('guild check failed:', String((e && e.message) || e)); gm = { gerr: 'blizzard' }; }
   if (gm.gerr) console.log('guild check:', gm.gerr);
   let token;
-  try { token = await customToken(env, 'bnet-' + id, { ...(tag ? { battletag: tag } : {}), gc: 1, ...gm }); } catch { return back(to, 'bnet-error=signing'); }
+  try { token = await customToken(env, 'bnet-' + id, { ...(tag ? { battletag: tag } : {}), gc: 2, ...gm }); } catch { return back(to, 'bnet-error=signing'); }
   if (!st.c) return back(to, 'bnet=' + token);
   const shown = list && list.map(({ h, id: _, ...c }) => c); // the links and ids were for the guild check only
   return back(to, `bnet=${token}&chars=${shown ? b64url(enc(JSON.stringify(shown))) : '-'}`);
@@ -561,6 +570,7 @@ async function guildCheck(env, list) {
   if (!list) return { gerr: 'profile' };
   const name = guildName(env), region = guildRegion(env);
   const officerRank = /^\d{1,2}$/.test(String(env.OFFICER_RANK || '').trim()) ? Number(env.OFFICER_RANK) : 1;
+  const raiderRank = /^\d{1,2}$/.test(String(env.RAIDER_RANK || '').trim()) ? Number(env.RAIDER_RANK) : 2;
   const mine = list.filter(c => c.r === region && c.h).sort((a, b) => b.l - a.l).slice(0, GUILD_CHECKS);
   if (!mine.length) return {};
   let bearer;
@@ -578,7 +588,7 @@ async function guildCheck(env, list) {
     if (!best || rank < best.rank) best = { rank, c: h.c };
   }
   const bis = best.rank === 0 ? 'owner' : best.rank <= officerRank ? 'officer' : 'member';
-  return { guild: name, bis, gchar: `${best.c.n} ${best.c.s}`.slice(0, 40) };
+  return { guild: name, bis, raid: best.rank <= raiderRank, gchar: `${best.c.n} ${best.c.s}`.slice(0, 40) };
 }
 
 // A guild's roster [{ id, name, rank }] from the guild a character summary names; null when Blizzard has none.
@@ -883,9 +893,15 @@ async function botCtx(env, more = []) {
   if (!siteGid) { const c = await bot.get('site/config'); siteGid = c && c.gid; }
   if (!siteGid) throw new Error('site/config has no gid: open BiSbound as the webmaster first');
   const g = `guilds/${siteGid}`;
-  const [cfg, hook, ...rest] = await bot.getAll([`${g}/bot/config`, `${g}/bot/hook`, ...more.map(p => `${g}/${p}`)]);
-  return { bot, g, cfg: cfg || {}, hook, more: rest };
+  const [cfg, hook, rhook, ...rest] = await bot.getAll([`${g}/bot/config`, `${g}/bot/hook`, `${g}/bot/rhook`, ...more.map(p => `${g}/${p}`)]);
+  return { bot, g, cfg: cfg || {}, hook, rhook, more: rest };
 }
+// Where an event's post goes: the Raider channel for a Raiders-only event (none without one), else the channel for everyone
+const hookOf = (c, ev) => (ev && ev.raiders ? c.rhook : c.hook) || null;
+const hookById = (c, id) => [c.hook, c.rhook].find(h => h && h.id === id) || null;
+// Does a Discord link's player see Raiders-only events? As firestore.rules isRaider(), from the claims of their last sign-in.
+const WEBMASTER = 'bnet-131962126'; // firestore.rules isWebmaster()
+const raiderLink = l => !!l && (l.uid === WEBMASTER || (l.claims && (l.claims.raid === true || ['owner', 'officer'].includes(l.claims.bis))));
 
 // Discord's API. A webhook's own address needs no bot token. Asked to slow down, it waits once.
 async function dapi(env, method, path, body, bot = true) {
@@ -996,10 +1012,14 @@ async function signUp(env, user, eid, status, choice) {
   const me = await firestore(env, link.uid, link.claims || {});
   const member = await me.get(`${g}/members/${link.uid}`);
   if (!member || !APPROVED.includes(member.status)) return { content: 'BiSbound doesn\'t let you in at the moment (not in the guild, or not approved yet).', components: [siteRow()] };
-  const [ev, was, cards] = await Promise.all([
-    me.get(`${g}/events/${eid}`), me.get(`${g}/signups/${eid}_${link.uid}`), me.query(g, 'chars', [['uid', '==', link.uid]]),
-  ]);
+  let ev;
+  try { ev = await me.get(`${g}/events/${eid}`); } catch (e) {
+    // a Raiders-only event, and the player isn't a Raider (by their in-game rank at their last sign-in)
+    if (e.status === 403) return { content: 'This event is for Raiders only. Just made Raider in the game? Sign in on BiSbound again, then click again.', components: [siteRow()] };
+    throw e;
+  }
   if (!ev) return { content: 'This event isn\'t on the calendar any more.' };
+  const [was, cards] = await Promise.all([me.get(`${g}/signups/${eid}_${link.uid}`), me.query(g, 'chars', [['uid', '==', link.uid]])]);
   if (!ev.signup) return { content: `**${ev.title}** has no sign-ups.`, components: [siteRow(eid)] };
   if (Date.now() >= closesAt(ev)) return { content: `Sign-ups for **${ev.title}** are closed.`, components: [siteRow(eid)] };
   const options = cards.sort((a, b) => String(a.name).localeCompare(String(b.name)))
@@ -1023,7 +1043,7 @@ async function signUp(env, user, eid, status, choice) {
     // the same document the site saves (app.js saveSignup)
     const doc = {
       eid, uid: link.uid, name: member.name, charId: c.charId, char: c.name, cls: c.cls, spec, role: roleOf(c.cls, spec),
-      status, note: (was && was.note) || '',
+      status, note: (was && was.note) || '', raiders: !!ev.raiders,
       pick: was && was.pick && sits(was.status) && sits(status) && was.charId === c.charId && was.spec === spec ? was.pick : '',
       at: was && was.at && (was.status === status || (SU_IN.includes(was.status) && SU_IN.includes(status))) ? was.at : Date.now(),
     };
@@ -1061,14 +1081,16 @@ function charMenu(eid, status, options, placeholder) {
 
 // /bisbound: your link, and the next events with your answer.
 async function meCommand(env, user) {
-  const { bot, g, cfg, hook, more: [link] } = await botCtx(env, [`dlinks/${user.id}`]);
+  const c = await botCtx(env, [`dlinks/${user.id}`]);
+  const { bot, g, cfg, more: [link] } = c;
   if (!link) return linkAnswer(env, user, 'Link your Discord account to your BiSbound account, to sign up for events with the buttons here.');
   const now = Date.now();
   const evs = await bot.query(g, 'events', [['start', '>=', now]]);
-  const next = evs.filter(e => e.signup && e.start - now < POST_AHEAD).sort((a, b) => a.start - b.start).slice(0, 8);
+  const next = evs.filter(e => e.signup && e.start - now < POST_AHEAD && (!e.raiders || raiderLink(link))).sort((a, b) => a.start - b.start).slice(0, 8);
   const got = await bot.getAll(next.flatMap(e => [`${g}/signups/${e.id}_${link.uid}`, `${g}/dposts/${e.id}`]));
   const lines = next.map((e, n) => {
     const s = got[2 * n], p = got[2 * n + 1];
+    const hook = hookOf(c, e);
     const where = p && p.msg && !p.gone && hook && p.hook === hook.id ? jumpUrl(hook, p) : evUrl(e.id);
     return `[${e.title}](${where}) <t:${sec(e.start)}:f>: ${s ? `**${SU_STATUS[s.status] || s.status}**` : now < closesAt(e) ? 'not answered' : 'sign-ups closed'}`;
   });
@@ -1088,12 +1110,14 @@ async function setupCommand(env, i, user) {
   const c = await botCtx(env);
   const { bot, g, cfg } = c;
   if (cfg.on && cfg.server && cfg.server !== i.guild_id) return { content: 'BiSbound already posts in another Discord server. Run `/bisbound-setup off:True` there first.' };
+  if (opts.raiders) return raiderSetup(env, i, user, c, opts);
   if (opts.off) {
     await bot.set(`${g}/bot/config`, { on: false, by: nameOf(user), at: Date.now() }, { merge: true });
     return { content: 'BiSbound stopped posting events. Its posts stay, without updates; their buttons no longer sign anyone up. Run `/bisbound-setup` to start again.' };
   }
   const ch = i.channel || {};
   if (![0, 5].includes(ch.type)) return { content: 'Run this in a text channel: BiSbound posts events in the channel where you run it.' };
+  if (c.rhook && c.rhook.channel === i.channel_id) return { content: 'This is the channel for Raiders-only events. Run `/bisbound-setup` (without raiders) in the channel everyone sees.' };
   let hook = c.hook && c.hook.channel === i.channel_id ? c.hook : null;
   if (hook && !(await dapi(env, 'GET', hookUrl(hook), undefined, false)).ok) hook = null; // deleted in Discord
   if (!hook) {
@@ -1118,6 +1142,52 @@ async function setupCommand(env, i, user) {
     conf.remind ? `${conf.remind} hours before sign-ups close, it mentions the linked players who haven't answered yet (option reminder, 0 is off).` : 'No reminder before sign-ups close (option reminder).',
     conf.start ? `${conf.start} minutes before the start, it mentions the line-up (option start, 0 is off).` : 'No reminder at the start (option start).',
     'Run this again to change it: options you leave out go back to these defaults.',
+  ];
+  return { content: say.join('\n') };
+}
+// /bisbound-setup raiders:True: this channel gets the Raiders-only events. Only Raiders and officers should see it in
+// Discord; who may sign up is the in-game rank either way (firestore.rules).
+async function raiderSetup(env, i, user, c, opts) {
+  const { bot, g, cfg } = c;
+  if (opts.off) {
+    await bot.set(`${g}/bot/config`, { rchannel: '', rchName: '', rrole: '', by: nameOf(user), at: Date.now() }, { merge: true });
+    if (c.rhook) {
+      await bot.del(`${g}/bot/rhook`);
+      await dapi(env, 'DELETE', hookUrl(c.rhook), undefined, false).catch(() => {});
+    }
+    return { content: 'BiSbound no longer posts Raiders-only events. Its posts in the Raider channel stay, without updates. Run `/bisbound-setup raiders:True` in a channel to start again.' };
+  }
+  if (!cfg.on || !c.hook) return { content: 'First set up the channel for everyone\'s events: run `/bisbound-setup` there. Then run this in the Raider channel.' };
+  const ch = i.channel || {};
+  if (![0, 5].includes(ch.type)) return { content: 'Run this in a text channel: BiSbound posts the Raiders-only events in the channel where you run it.' };
+  if (i.channel_id === cfg.channel) return { content: 'This is the channel everyone sees. Raiders-only events need a channel of their own that only Raiders and officers can see: run this there.' };
+  let hook = c.rhook && c.rhook.channel === i.channel_id ? c.rhook : null;
+  if (hook && !(await dapi(env, 'GET', hookUrl(hook), undefined, false)).ok) hook = null; // deleted in Discord
+  if (!hook) {
+    const r = await dapi(env, 'POST', `/channels/${i.channel_id}/webhooks`, { name: 'BiSbound' });
+    if (r.status === 403) return { content: 'BiSbound can\'t post here: give it the **Manage Webhooks** permission in this channel, then run this again.' };
+    if (!r.ok) throw new Error(`webhook ${r.status} ${(await r.text()).slice(0, 300)}`);
+    const w = await r.json();
+    hook = { id: w.id, token: w.token, channel: i.channel_id, server: i.guild_id };
+    await bot.set(`${g}/bot/rhook`, hook);
+    if (c.rhook && c.rhook.id !== hook.id) await dapi(env, 'DELETE', hookUrl(c.rhook), undefined, false).catch(() => {}); // the old Raider channel's
+  }
+  // who sees this channel: does it keep @everyone out (the server's default role has the server's own id)?
+  let open = null;
+  const cr = await dapi(env, 'GET', `/channels/${i.channel_id}`);
+  if (cr.ok) {
+    const chan = await cr.json().catch(() => ({}));
+    open = !(chan.permission_overwrites || []).some(o => o && o.id === i.guild_id && (BigInt(o.deny || 0) & 1024n)); // 1024: View Channel
+  }
+  const conf = { rchannel: i.channel_id, rchName: String(ch.name || '').slice(0, 100), rrole: opts.ping ? String(opts.ping) : '', by: nameOf(user), at: Date.now() };
+  await bot.set(`${g}/bot/config`, conf, { merge: true });
+  const n = await syncAll(env, { ...c, cfg: { ...cfg, ...conf }, rhook: hook, left: 20 }, true); // what this run has left after the above
+  const say = [
+    `Done: BiSbound posts Raiders-only events in this channel, ${POST_AHEAD / DAY} days before they start${n.posted ? ` (${n.posted} posted or moved now${n.more ? ', the rest within 15 minutes' : ''})` : ''}. When an event is switched to or from Raiders only, its post moves.`,
+    conf.rrole ? `A new one mentions <@&${conf.rrole}>.` : 'New ones mention no one (option ping: a role to mention here, e.g. your Raider role).',
+    open ? '**Check who can see this channel:** it doesn\'t keep @everyone out (View Channel). Only Raiders and officers should see it: everyone who can see these posts can read them, even if only Raiders can sign up.'
+      : 'Only who can see this channel sees these posts. Who may sign up is their rank in the game, not the Discord role.',
+    'Reminders follow the settings of the channel for everyone. Run this again to change the ping; `raiders:True off:True` stops it.',
   ];
   return { content: say.join('\n') };
 }
@@ -1230,15 +1300,28 @@ const cancelledPost = post => ({
 const digest = async s => b64url(await crypto.subtle.digest('SHA-1', enc(s)));
 
 // Post an event, or bring its post up to date. Returns { ev, sus } (sus null when nothing was read), or null when the
-// event is gone. dposts/{eid}: { msg, hook, start, at, hash, open, role, gone, r1, r2, rm }.
+// event is gone. dposts/{eid}: { msg, hook, start, at, hash, open, role, gone, r1, r2, rm }. The post goes in the
+// channel hookOf gives: when that changes (the event became Raiders only, or for everyone), it moves there.
 async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
-  const { bot, g, cfg, hook } = c;
-  if (!cfg.on || !hook) return ev ? { ev, sus: null } : null;
+  const { bot, g, cfg } = c;
+  if (!cfg.on || !(c.hook || c.rhook)) return ev ? { ev, sus: null } : null;
   const path = `dposts/${eid}`;
   if (ev === undefined && post === undefined) [ev, post] = await bot.getAll([`${g}/events/${eid}`, `${g}/${path}`]);
   else if (ev === undefined) ev = await bot.get(`${g}/events/${eid}`);
   else if (post === undefined) post = await bot.get(`${g}/${path}`);
   const now = Date.now();
+  const live = post && post.msg && !post.gone ? hookById(c, post.hook) : null; // the webhook its post is under
+  const hook = ev ? hookOf(c, ev) : live;
+  if (ev && live && (!hook || live.id !== hook.id)) {
+    // in the wrong channel: the post and its reminders go (a Raiders-only event never stays where everyone sees it)
+    for (const id of [post.msg, ...(Array.isArray(post.rm) ? post.rm : [])]) {
+      const r = await dapi(env, 'DELETE', hookUrl(live, id), undefined, false);
+      if (!r.ok && r.status !== 404) throw new Error(`move ${r.status} ${(await r.text()).slice(0, 200)}`);
+    }
+    await bot.del(`${g}/${path}`);
+    post = null;
+  }
+  if (!hook) return ev ? { ev, sus: null } : null; // a Raiders-only event without a Raider channel: not posted
   const mine = post && post.msg && post.hook === hook.id && !post.gone;
   if (!ev) { // cancelled: the post says so
     if (mine) {
@@ -1251,7 +1334,8 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   if (post && post.gone && post.hook === hook.id) return { ev, sus: null }; // deleted in Discord: left alone
   if (!mine && (now > evEnd(ev) || ev.start - now > POST_AHEAD)) return { ev, sus: null }; // not (yet) posted
   const sus = ev.signup ? await bot.query(g, 'signups', [['eid', '==', eid]]) : [];
-  const role = mine ? post.role || '' : (!quiet && cfg.role) || '';
+  const raiderPost = !!c.rhook && hook.id === c.rhook.id;
+  const role = mine ? post.role || '' : (!quiet && (raiderPost ? cfg.rrole : cfg.role)) || ''; // the Raider channel has its own ping
   const msg = postOf(ev, sus, eid, cfg, role, now);
   const hash = await digest(JSON.stringify(msg));
   const open = msg.components.length > 1;
@@ -1260,7 +1344,7 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
     const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...msg, allowed_mentions: { parse: [] } }, false);
     if (r.status === 404) { // the post (or the webhook) was deleted in Discord
       const why = await r.json().catch(() => ({}));
-      if (why.code === 10015) await bot.del(`${g}/bot/hook`); // the webhook: nothing posts until /bisbound-setup again
+      if (why.code === 10015) await bot.del(`${g}/bot/${raiderPost ? 'rhook' : 'hook'}`); // the webhook: nothing posts there until /bisbound-setup again
       else await bot.set(`${g}/${path}`, { gone: true, upd: now }, { merge: true });
       return { ev, sus };
     }
@@ -1277,7 +1361,7 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   if (!r.ok) {
     const text = (await r.text()).slice(0, 200);
     await bot.del(`${g}/${path}`).catch(() => {});
-    if (r.status === 404) await bot.del(`${g}/bot/hook`).catch(() => {});
+    if (r.status === 404) await bot.del(`${g}/bot/${raiderPost ? 'rhook' : 'hook'}`).catch(() => {});
     throw new Error(`post ${r.status} ${text}`);
   }
   const m = await r.json();
@@ -1287,9 +1371,9 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
 
 // Every event from yesterday on: post the new ones, redraw when sign-ups close, cancel the gone ones, remind.
 async function syncAll(env, c, quiet = false) {
-  const { bot, g, cfg, hook } = c;
+  const { bot, g, cfg } = c;
   const out = { posted: 0, synced: 0, reminded: 0, more: false };
-  if (!cfg.on || !hook) return { ...out, off: true };
+  if (!cfg.on || !(c.hook || c.rhook)) return { ...out, off: true };
   const now = Date.now();
   const [evs, posts] = await Promise.all([
     bot.query(g, 'events', [['start', '>=', now - DAY]]),
@@ -1300,19 +1384,23 @@ async function syncAll(env, c, quiet = false) {
   for (const ev of evs.sort((a, b) => a.start - b.start)) {
     const post = byId.get(ev.id) || null;
     byId.delete(ev.id);
-    const mine = post && post.msg && post.hook === hook.id && !post.gone;
+    const hook = hookOf(c, ev);
+    const live = post && post.msg && !post.gone ? hookById(c, post.hook) : null;
+    const moved = !!live && (!hook || live.id !== hook.id); // its post is in the other channel
+    const mine = !!hook && !moved && post && post.msg && post.hook === hook.id && !post.gone;
     const open = !!ev.signup && now < closesAt(ev);
-    const due = mine ? post.open !== open : !(post && post.gone && post.hook === hook.id) && now < evEnd(ev) && ev.start - now <= POST_AHEAD;
+    const due = moved || (!!hook && (mine ? post.open !== open : !(post && post.gone && post.hook === hook.id) && now < evEnd(ev) && ev.start - now <= POST_AHEAD));
     if (due) {
-      if (c.left < COST.sync) { out.more = true; continue; }
-      c.left -= COST.sync;
+      const cost = COST.sync + (moved ? 2 + (Array.isArray(post.rm) ? post.rm.length : 0) : 0);
+      if (c.left < cost) { out.more = true; continue; }
+      c.left -= cost;
       const r = await syncEvent(env, c, ev.id, { ev, post, quiet });
       if (r && r.posted) out.posted++; else out.synced++;
     }
     if (mine && !quiet) out.reminded += await remind(env, c, ev, post, now);
   }
   for (const post of byId.values()) { // the event is gone (the site's message about it didn't come through)
-    if (post.msg && post.hook === hook.id && !post.gone && c.left >= 2) { c.left -= 2; await syncEvent(env, c, post.id, { ev: null, post }); out.synced++; }
+    if (post.msg && hookById(c, post.hook) && !post.gone && c.left >= 2) { c.left -= 2; await syncEvent(env, c, post.id, { ev: null, post }); out.synced++; }
   }
   return out;
 }
@@ -1320,7 +1408,9 @@ async function syncAll(env, c, quiet = false) {
 // Reminders, each once: before sign-ups close (the linked players who haven't answered) and at the start (the line-up).
 // When the event is over, they're deleted again.
 async function remind(env, c, ev, post, now) {
-  const { bot, g, cfg, hook } = c;
+  const { bot, g, cfg } = c;
+  const hook = hookOf(c, ev);
+  if (!hook) return 0;
   const path = `${g}/dposts/${ev.id}`;
   const rm = Array.isArray(post.rm) ? post.rm : [];
   if (now > evEnd(ev)) {
@@ -1349,7 +1439,7 @@ async function remind(env, c, ev, post, now) {
     const answered = new Set(sus.map(x => x.uid));
     const day = dayOf(ev.start);
     const off = new Set(away.filter(a => (a.list || []).some(r => r && r.from <= day && day <= r.to)).map(a => a.id));
-    users = links.filter(l => ok.has(l.uid) && !answered.has(l.uid) && !off.has(l.uid)).map(l => l.id).slice(0, 80);
+    users = links.filter(l => ok.has(l.uid) && !answered.has(l.uid) && !off.has(l.uid) && (!ev.raiders || raiderLink(l))).map(l => l.id).slice(0, 80);
     if (!users.length) return 0;
     text = `**${ev.title}** <t:${sec(ev.start)}:f>: sign-ups close <t:${sec(close)}:R>. Not answered yet: ${users.map(u => `<@${u}>`).join(' ')}\n${jump}`;
   } else {
@@ -1375,6 +1465,7 @@ async function linkFromSite(env, who, body) {
   const claims = {};
   if (typeof who.guild === 'string') claims.guild = who.guild;
   if (typeof who.bis === 'string') claims.bis = who.bis;
+  if (typeof who.raid === 'boolean') claims.raid = who.raid;
   const seen = (Number(who.auth_time) || 0) * 1000;
   const mine = await c.bot.query(c.g, 'dlinks', [['uid', '==', uid]]);
   if (body.code) {
@@ -1423,7 +1514,8 @@ async function register(env) {
         { type: 8, name: 'ping', description: 'A role to mention when a new event is posted (default: none)' },
         { type: 4, name: 'reminder', description: 'Hours before sign-ups close: mention who hasn\'t answered (0: off; default 24)', min_value: 0, max_value: 72 },
         { type: 4, name: 'start', description: 'Minutes before the start: mention the line-up (0: off; default 30)', min_value: 0, max_value: 180 },
-        { type: 5, name: 'off', description: 'Stop posting events' },
+        { type: 5, name: 'off', description: 'Stop posting events (with raiders: stop posting Raiders-only events)' },
+        { type: 5, name: 'raiders', description: 'Make this the channel for Raiders-only events (only Raiders and officers should see it)' },
       ],
     },
   ];
