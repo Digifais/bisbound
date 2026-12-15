@@ -42,8 +42,9 @@
  * the setup (it's what the armory shows anyway). rank is null when the roster has no rank for it.
  *
  * Gear: GET /?region=eu&name=first-last, with the header Authorization: Bearer <Firebase ID token> of a player signed in
- * to BiSbound  →  { name, region, level, avatar, talents, items: [{ slot, id, name, quality, icon, enchants: [effect ids] }] }
- * level is the character's level from its profile; avatar is the address of its portrait (its head, as Blizzard renders
+ * to BiSbound  →  { name, region, level, rank, avatar, talents, items: [{ slot, id, name, quality, icon, enchants: [effect ids] }] }
+ * level is the character's level from its profile; rank its rank in the site's guild from the guild roster (0: the guild
+ * master; Blizzard gives no rank names), null when it isn't in that guild or the roster doesn't say; avatar is the address of its portrait (its head, as Blizzard renders
  * it); talents are its talent sets [{ active, trees: [{ name, points, talents: [{ id, spell, name, rank }] }] }] (dual
  * spec: two sets): per tree the talents with points in them, as Blizzard names them (id: the talent's, spell: the spell
  * of the rank it has). Each is null if Blizzard has none.
@@ -211,12 +212,13 @@ export default {
     } else {
       const data = await res.json();
       const worn = (data.equipped_items || []).filter(e => e && e.item && e.item.id);
-      const [found, profile] = await Promise.all([Promise.all(worn.map(e => iconOf(e, region, bearer))), profileOf(data, region, slug, bearer)]);
+      const [found, profile] = await Promise.all([Promise.all(worn.map(e => iconOf(e, region, bearer))), profileOf(env, data, region, slug, bearer)]);
       status = 200;
       body = {
         name: data.character && data.character.name || null,
         region,
         level: profile.level,
+        rank: profile.rank,
         avatar: profile.avatar,
         talents: profile.talents,
         items: worn.map((e, n) => ({
@@ -373,10 +375,10 @@ async function blizzardJson(url, bearer) {
   } catch { return null; }
 }
 
-// The character's level and portrait. The level is on its profile page (linked from the equipment page); the portrait
-// on its character-media page, next to the equipment page or else linked from the profile. Only an image on Blizzard's
-// render server is passed on. Anything that goes wrong gives null for that part.
-async function profileOf(data, region, slug, bearer) {
+// The character's level, guild rank and portrait. The level and guild are on its profile page (linked from the equipment
+// page); the portrait on its character-media page, next to the equipment page or else linked from the profile. Only an
+// image on Blizzard's render server is passed on. Anything that goes wrong gives null for that part.
+async function profileOf(env, data, region, slug, bearer) {
   const base = `https://${region}.api.blizzard.com/profile/wow/character/${encodeURIComponent(slug)}`;
   const link = blizzardUrl(data.character && data.character.key && data.character.key.href, region, '/profile/wow/character/')
     || new URL(`${base}?namespace=profile-forever-${region}&locale=en_US`);
@@ -385,11 +387,8 @@ async function profileOf(data, region, slug, bearer) {
     blizzardJson(new URL(`${base}/character-media?namespace=profile-forever-${region}&locale=en_US`), bearer),
     blizzardJson(new URL(`${base}/specializations?namespace=profile-forever-${region}&locale=en_US`), bearer),
   ]);
-  let media = direct;
-  if (!media) {
-    const m = summary && blizzardUrl(summary.media && summary.media.href, region, '/profile/wow/character/');
-    media = m && await blizzardJson(m, bearer);
-  }
+  const m = !direct && summary && blizzardUrl(summary.media && summary.media.href, region, '/profile/wow/character/');
+  const [media, rank] = await Promise.all([m ? blizzardJson(m, bearer) : direct, guildRankOf(env, summary, region, bearer)]);
   const level = summary && Number.isInteger(summary.level) && summary.level > 0 && summary.level <= 100 ? summary.level : null;
   const assets = media && Array.isArray(media.assets) ? media.assets : [];
   const pick = (assets.find(a => a && a.key === 'avatar') || {}).value || (media && media.avatar_url) || null; // avatar_url: the older shape
@@ -398,7 +397,28 @@ async function profileOf(data, region, slug, bearer) {
     const url = new URL(pick);
     if (url.protocol === 'https:' && url.hostname === 'render.worldofwarcraft.com' && /\.(jpe?g|png)$/i.test(url.pathname)) avatar = url.href;
   } catch { /* no portrait */ }
-  return { level, avatar, talents: talentsOf(specs) };
+  return { level, rank, avatar, talents: talentsOf(specs) };
+}
+
+// A character's rank in the site's guild (0: the guild master), from the guild's roster: null when it's in another guild
+// or none, or the roster doesn't have it. The roster is kept 10 minutes, as the roster refresh asks for every character
+// on BiSbound's roster in a row.
+const rosters = new Map(); // the guild's link → { at, list }
+const ROSTER_MS = 10 * 60 * 1000;
+async function guildRankOf(env, s, region, bearer) {
+  const g = s && s.guild;
+  if (!g || s.id == null || region !== guildRegion(env) || !sameName(g.name, guildName(env))) return null;
+  const key = (g.key && g.key.href) || String(g.id);
+  let hit = rosters.get(key);
+  if (!hit || Date.now() - hit.at > ROSTER_MS) {
+    const list = await rosterOf(g, region, bearer);
+    if (!list) return null;
+    if (rosters.size > 20) rosters.clear();
+    hit = { at: Date.now(), list };
+    rosters.set(key, hit);
+  }
+  const r = (hit.list.find(x => x.id === s.id) || {}).rank;
+  return Number.isInteger(r) && r >= 0 && r <= 9 ? r : null;
 }
 
 // Talent sets, small: which set is active, the points in each tree and the talents that have points. Names come as

@@ -115,7 +115,7 @@ async function refresh(gid, cid, card) {
     Object.assign(c, b, { bnetAt: b.worn.at });
     CORE.tickWorn(c, c.worn.items);
     await setDoc(['users', owner, 'bnet', charId], {
-      data: JSON.stringify({ at: b.worn.at, worn: b.worn, avatar: b.avatar, level: b.level }),
+      data: JSON.stringify({ at: b.worn.at, worn: b.worn, avatar: b.avatar, level: b.level, rank: b.rank }),
       expireAt: new Date(b.worn.at + KEEP),
     });
   }

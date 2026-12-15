@@ -61,6 +61,10 @@
   const approvedStatus = s => ['member', 'officer', 'owner', 'webmaster'].includes(s);
   const leaderStatus = s => s === 'owner' || s === 'webmaster';
   const statusChip = s => `<span class="chip ${s === 'member' ? '' : s === 'webmaster' ? 'webmaster' : 'rare'}">${esc(STATUS_LABEL[s] || s)}</span>`;
+  // The guild's rank names in the game, by rank number (0: the guild master). Blizzard's API only gives the number, so
+  // the names are here. On the roster a member whose best character in the guild has one of these ranks shows it in
+  // place of Member (officers and the guild leader keep theirs). The rank comes with a character's Battle.net data.
+  const GAME_RANKS = { 2: 'Raider' };
   // The one guild this site is for, and the webmaster, who is always in (firebase-config.js). Without SITE_GUILD the site is open.
   const SITE = typeof SITE_GUILD !== 'undefined' && SITE_GUILD && SITE_GUILD.name ? SITE_GUILD : null;
   const WEBMASTER_UID = typeof WEBMASTER !== 'undefined' ? WEBMASTER : null;
@@ -1771,14 +1775,14 @@
     dlinkRenewed = true;
     workerPost('discord/link', {}).catch(() => {});
   }
-  const hasBnet = c => !!(c && (c.worn || c.avatar || c.level));
+  const hasBnet = c => !!(c && (c.worn || c.avatar || c.level || c.rank != null));
   function dropBnet(c) {
-    c.worn = null; c.avatar = null; c.level = null; c.bnetAt = 0;
+    c.worn = null; c.avatar = null; c.level = null; c.rank = null; c.bnetAt = 0;
     bnetDirty.add(c.id);
   }
   function applyBnet(ch, body) {
     const b = CORE.bnetData(body, Date.now());
-    ch.worn = b.worn; ch.avatar = b.avatar; ch.level = b.level; ch.bnetAt = b.worn.at;
+    ch.worn = b.worn; ch.avatar = b.avatar; ch.level = b.level; ch.rank = b.rank; ch.bnetAt = b.worn.at;
     bnetDirty.add(ch.id);
   }
   // r: a users/{uid}/bnet document's data
@@ -1786,6 +1790,7 @@
     c.worn = parseWorn(r.worn);
     c.avatar = AVATAR_URL.test(r.avatar) ? r.avatar : null;
     c.level = Number.isInteger(r.level) && r.level > 0 && r.level <= 100 ? r.level : null;
+    c.rank = CORE.gameRank(r.rank);
     c.bnetAt = Number(r.at) || 0;
   }
   // Fetch a character's Battle.net data again, quietly: only what came from Battle.net changes, not your ticks.
@@ -2407,7 +2412,7 @@
       : w.status === 0 ? `<p class="whonote muted">Battle.net can't be asked about this character, so there's no gear or talents to show.</p>`
       : `<p class="whonote">Battle.net didn't answer just now. <button class="linkbtn" data-act="whoretry">Try again</button></p>`;
     return `<section class="frame whopage">
-      <div class="frame-title"><span style="color:${classColor(card.cls)}">${name}</span><small>${lvl ? `Level ${lvl} ` : ''}${esc((RACES[card.race] || {}).name || '')} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc(specLabel(card.cls, card.spec))}${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? ` / ${esc(specLabel(card.cls, card.spec2))}` : ''}${m ? ` · ${esc(m.name)} ${statusChip(m.status)}` : ''}</small></div>
+      <div class="frame-title"><span style="color:${classColor(card.cls)}">${name}</span><small>${lvl ? `Level ${lvl} ` : ''}${esc((RACES[card.race] || {}).name || '')} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc(specLabel(card.cls, card.spec))}${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? ` / ${esc(specLabel(card.cls, card.spec2))}` : ''}${m ? ` · ${esc(m.name)} ${memberChip(m)}` : ''}</small></div>
       ${back}${note}
       ${card.updatedAt ? `<p class="muted whoupd">${cardUpdated(card, 'Roster card updated')}.</p>` : ''}
       ${b ? renderWhoGear(card, b, pc) : ''}
@@ -2421,17 +2426,23 @@
     const t = Number(card.updatedAt) || 0;
     return t ? `<span title="${esc(new Date(t).toLocaleString('en-GB'))}">${what}${card.by === 'roster' ? ' from Battle.net' : ''} ${ago(t)}</span>` : '';
   }
+  // A player's best rank in the guild in the game (the lowest number) among their characters on the roster; null if none is known
+  const bestRank = id => G.cards.reduce((r, x) => (x.uid === id && Number.isInteger(x.rank) && (r == null || x.rank < r) ? x.rank : r), null);
+  // the name of that rank when the roster names it (GAME_RANKS), for a member: officers and the guild leader keep theirs
+  const rankName = m => (m.status === 'member' && GAME_RANKS[bestRank(m.uid)]) || null;
+  const memberChip = m => { const r = rankName(m); return r ? `<span class="chip grank" title="Their rank in the guild in the game">${esc(r)}</span>` : statusChip(m.status); };
   function renderRoster() {
     const byUid = new Map();
     for (const card of G.cards) { if (!byUid.has(card.uid)) byUid.set(card.uid, []); byUid.get(card.uid).push(card); }
-    const members = G.members.filter(m => approvedStatus(m.status)).sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.name.localeCompare(b.name));
+    const named = m => (rankName(m) ? bestRank(m.uid) : 99); // members with a named rank (Raider) before the others
+    const members = G.members.filter(m => approvedStatus(m.status)).sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || named(a) - named(b) || a.name.localeCompare(b.name));
     const me = cloud.user && cloud.user.uid;
     return `<section class="frame">
       <div class="frame-title">Roster<small>${plural(members.length, 'member')} · ${plural(G.cards.length, 'character')}</small></div>
       <div class="roster">${members.map(m => {
         const cards = (byUid.get(m.uid) || []).sort((a, b) => a.name.localeCompare(b.name));
         return `<div class="member">
-          <div class="mhead"><b>${esc(m.name)}</b> ${statusChip(m.status)}${m.uid === me ? ' <span class="chip">You</span>' : ''}${attChip(m.uid)}</div>
+          <div class="mhead"><b>${esc(m.name)}</b> ${memberChip(m)}${m.uid === me ? ' <span class="chip">You</span>' : ''}${attChip(m.uid)}</div>
           ${cards.length ? cards.map(card => `<a class="mcard" href="${whoHref(card)}" data-act="who" data-id="${esc(cardIdOf(card))}" title="${esc(card.name)}'s gear, talents and needs"><div class="mchar"><img src="${ICON(specIcon(card.cls, card.spec), 'small')}" alt="">
             <span class="mname" style="color:${classColor(card.cls)}">${esc(card.name)}</span> <span class="muted">${esc(specLabel(card.cls, card.spec))} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc((RACES[card.race] || {}).name || '')}</span>
             <span class="xp mini" title="${esc(cardListName(card))} BiS"><span class="fill" style="width:${Number(card.pct) || 0}%"></span><span class="txt">${Number(card.pct) || 0}%</span></span></div>
@@ -4333,7 +4344,7 @@
   // charsFresh: your character list came from the cloud itself, not from this browser's copy. Only then is it safe
   // to share all your characters with the guild: one deleted on another computer (or in the database) may still be here.
   const cloud = { status: 'off', msg: cloudReady ? 'Connecting…' : 'Cloud sync is not set up yet.', at: null, user: null, loading: cloudReady, charsLoaded: false, charsFresh: false,
-    bnetDocs: {}, bnetFresh: false, // bnetDocs: users/{uid}/bnet as the cloud has it ({ at, worn, avatar, level } per character)
+    bnetDocs: {}, bnetFresh: false, // bnetDocs: users/{uid}/bnet as the cloud has it ({ at, worn, avatar, level, rank } per character)
     claims: null, authAt: 0, siteGid: undefined, profileGuild: undefined, siteFresh: false, profileFresh: false, settingUp: false };
     // claims: the sign-in's guild check; siteGid: site/config, profileGuild: your profile's guild (both undefined while loading;
     // fresh: the answer came from the cloud, not this computer's copy)
@@ -4402,7 +4413,7 @@
   const charRef = id => ref('users', uid(), 'characters', id);
   const bnetRef = id => ref('users', uid(), 'bnet', id);
   // The character as saved in the cloud: without its Battle.net data, which has its own document (and expiry)
-  const cloudChar = c => ({ ...saveable(c), worn: undefined, avatar: undefined, level: undefined, bnetAt: undefined });
+  const cloudChar = c => ({ ...saveable(c), worn: undefined, avatar: undefined, level: undefined, rank: undefined, bnetAt: undefined });
   const profileRef = () => ref('users', uid());
   const setProfile = data => fb.fsM.setDoc(profileRef(), { ...data, updatedAt: Date.now() }, { merge: true });
   const syncedIds = () => (L.synced[uid()] = L.synced[uid()] || {});
@@ -4540,7 +4551,7 @@
   // A character from the cloud carries no Battle.net data (that has its own documents): keep this computer's, or the cloud's if newer
   function takeBnet(c, local) {
     if (hasBnet(c)) { dirty.add(c.id); bnetDirty.add(c.id); } // saved before the split: move it to its own document
-    if (local && (local.bnetAt || 0) > (c.bnetAt || 0)) { c.worn = local.worn; c.avatar = local.avatar; c.level = local.level; c.bnetAt = local.bnetAt; }
+    if (local && (local.bnetAt || 0) > (c.bnetAt || 0)) { c.worn = local.worn; c.avatar = local.avatar; c.level = local.level; c.rank = local.rank ?? null; c.bnetAt = local.bnetAt; }
     const r = cloud.bnetDocs[c.id];
     if (r && r.at > (c.bnetAt || 0)) setBnetFrom(c, r);
   }
@@ -4565,7 +4576,7 @@
         if (seen.has(id)) continue;
         // deleted elsewhere, or expired: the same data goes here
         const c = L.chars[id];
-        if (c && hasBnet(c) && c.bnetAt <= cloud.bnetDocs[id].at) { c.worn = null; c.avatar = null; c.level = null; c.bnetAt = 0; changed = true; }
+        if (c && hasBnet(c) && c.bnetAt <= cloud.bnetDocs[id].at) { c.worn = null; c.avatar = null; c.level = null; c.rank = null; c.bnetAt = 0; changed = true; }
         delete cloud.bnetDocs[id];
       }
     }
@@ -4608,7 +4619,7 @@
         const c = L.chars[id];
         if (c && hasBnet(c) && c.bnetAt) {
           if (cloud.bnetDocs[id] && cloud.bnetDocs[id].at === c.bnetAt) continue; // the cloud has it already
-          const r = { at: c.bnetAt, worn: c.worn, avatar: c.avatar, level: c.level };
+          const r = { at: c.bnetAt, worn: c.worn, avatar: c.avatar, level: c.level, rank: c.rank ?? null };
           await fb.fsM.setDoc(bnetRef(id), { data: JSON.stringify(r), expireAt: fb.fsM.Timestamp.fromMillis(c.bnetAt + BNET_KEEP) });
           cloud.bnetDocs[id] = r;
         } else if (cloud.bnetDocs[id] || !c) {

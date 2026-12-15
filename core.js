@@ -80,10 +80,11 @@ const CORE = (() => {
       worn: null, // { at, items: [{ slot, id, name, q, i, ench }] }: what the character wore in the game at the last sync (i: icon)
       avatar: AVATAR_URL.test(s.avatar) ? s.avatar : null, // the character's portrait from the last Battle.net sync
       level: Number.isInteger(s.level) && s.level > 0 && s.level <= 100 ? s.level : null, // its level then; null: shown as 60
+      rank: gameRank(s.rank), // its rank in the site's guild then (0: the guild master); null: not in it, or not known
       tickAt: Number(s.tickAt) || 0, // the worn gear of this time (worn.at) is ticked: see tickWorn
     };
     c.worn = parseWorn(s.worn);
-    // when its Battle.net data (worn, avatar, level) was fetched: Blizzard's API terms allow keeping it 30 days at most
+    // when its Battle.net data (worn, avatar, level, rank) was fetched: Blizzard's API terms allow keeping it 30 days at most
     c.bnetAt = Number(s.bnetAt) || (c.worn ? c.worn.at : 0);
     if (!SPECS[specKey(c)]) c.spec = legacy ? 'shadow' : specsOf(cls)[0];
     if (c.weapon !== '1h' && c.weapon !== '2h') c.weapon = legacy ? '2h' : defaultWeapon(c.cls, c.spec);
@@ -266,7 +267,7 @@ const CORE = (() => {
   }
 
   /* ================= Battle.net ================= */
-  // The Worker's answer for a character (tools/bnet-worker.js) as the site keeps it: { worn, avatar, level }
+  // The Worker's answer for a character (tools/bnet-worker.js) as the site keeps it: { worn, avatar, level, rank }
   function bnetData(body, at) {
     const items = (Array.isArray(body && body.items) ? body.items : []).filter(x => x && BNET_SLOT[x.slot] && Number(x.id));
     return {
@@ -274,8 +275,11 @@ const CORE = (() => {
         q: Number.isInteger(x.quality) ? x.quality : null, i: ICON_NAME.test(x.icon) ? x.icon : '', ench: Number((x.enchants || [])[0]) || 0 })) },
       avatar: AVATAR_URL.test(body && body.avatar) ? body.avatar : null,
       level: Number.isInteger(body && body.level) && body.level > 0 && body.level <= 100 ? body.level : null,
+      rank: gameRank(body && body.rank),
     };
   }
+  // A rank in the guild in the game, as Blizzard numbers them: 0 (the guild master) to 9; null for anything else
+  function gameRank(v) { return Number.isInteger(v) && v >= 0 && v <= 9 ? v : null; }
   // Tick the gear a character wears (worn items as bnetData gives them), on its main and off spec's lists, as the
   // Battle.net sync does: it only adds, never unticks. The guide's enchant for a slot counts as done when the item worn
   // there has it. Changes the character; says what it ticked, the worn items on neither list, and the enchants it ticked.
@@ -336,17 +340,18 @@ const CORE = (() => {
       spec2: c.spec2 || null, pct2: off ? off.p.pct : null, needs2: off ? [...off.needs].filter(id => !main.needs.has(id)) : [],
       ench: wornEnch || ench(c), ench2: c.spec2 ? wornEnch || ench(asSpec(c, true)) : null, enchBy: wornEnch ? 'bnet' : 'prep',
       cl: [cl.filter(x => x.done).length, cl.length],
+      rank: gameRank(c.rank), // its rank in the guild in the game, from Battle.net: the roster names some (app.js GAME_RANKS)
       updatedAt: Date.now(),
     };
   }
   // A card's content, to see whether it changed (auto: the roster refresh may update it, see tools/roster-refresh.mjs)
-  const cardKey = x => JSON.stringify([x.name, x.race, x.cls, x.spec, x.pct, x.done, x.total, x.needs, x.wish, x.spec2 || null, x.pct2 ?? null, x.needs2 || [], x.list || 'pre', x.ench || null, x.ench2 || null, x.enchBy || null, x.cl || null, x.auto !== false]);
+  const cardKey = x => JSON.stringify([x.name, x.race, x.cls, x.spec, x.pct, x.done, x.total, x.needs, x.wish, x.spec2 || null, x.pct2 ?? null, x.needs2 || [], x.list || 'pre', x.ench || null, x.ench2 || null, x.enchBy || null, x.cl || null, x.auto !== false, x.rank ?? null]);
 
   return {
     obj, NAME_MAX, AVATAR_URL, ICON_NAME, SLOT_BY_KEY, CAT_OF, RULE_BY_KEY, GOAL_BY_KEY, goalOf, strictView, ENCH_SLOTS,
     BNET_PART, bnetName, bnetNameOk, specKey, specsOf, raidLists, listOf, factionOf, rangedName, slotName,
     defaultWeapon, defaultChecklist, preDual, parseWorn, migrateChar, asSpec,
     guideItems, allItems, rankV, isOwned, HAND_KEYS, hasTwo, sameId, handPicks, isSkipped, isWished, isExcluded, isPursuable,
-    byRank, activeSlots, slotInfo, allSlotInfo, progress, enchantList, bnetData, tickWorn, specNeeds, cardOf, cardKey,
+    byRank, activeSlots, slotInfo, allSlotInfo, progress, enchantList, bnetData, gameRank, tickWorn, specNeeds, cardOf, cardKey,
   };
 })();
