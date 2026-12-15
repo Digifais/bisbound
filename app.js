@@ -4955,11 +4955,13 @@
   }
   // Officers: give each sign-up, soft reserve and raid group the raiders its event has (and an event from before
   // Raiders-only events raiders: false), so the others' queries (raiders == false) find exactly theirs. Runs as the
-  // lists come in; each document is tried once per page.
+  // lists come in; each document is tried once per page. Firestore tells the lists about a write before it's done (and not
+  // again after), so whatever comes in meanwhile makes it look once more when it's done.
   const raidersTried = new Set();
-  let raidersBusy = false;
+  let raidersBusy = false, raidersAgain = false;
   async function fixRaiders() {
-    if (!G.officer || !G.raider || raidersBusy || G.wait.has('events') || !fb) return;
+    if (!G.officer || !G.raider || G.wait.has('events') || !fb) return;
+    if (raidersBusy) { raidersAgain = true; return; }
     const want = new Map(G.events.map(e => [e.id, e.raiders === true]));
     const jobs = [];
     for (const e of G.events) if (typeof e.raiders !== 'boolean') jobs.push(['events', e.id, false]);
@@ -4968,7 +4970,7 @@
     for (const [id, x] of Object.entries(G.comps)) if (want.has(id) && x.raiders !== want.get(id)) jobs.push(['comps', id, want.get(id)]);
     const todo = jobs.filter(([k, id, v]) => !raidersTried.has(`${k}/${id}:${v}`));
     if (!todo.length) return;
-    raidersBusy = true;
+    raidersBusy = true; raidersAgain = false;
     const gid = G.gid;
     try {
       for (const [k, id, v] of todo) {
@@ -4976,7 +4978,10 @@
         if (G.gid !== gid) break;
         await fb.fsM.setDoc(ref('guilds', gid, k, id), { raiders: v }, { merge: true }).catch(e => console.warn('raiders', k, (e && e.code) || e));
       }
-    } finally { raidersBusy = false; }
+    } finally {
+      raidersBusy = false;
+      if (raidersAgain) { raidersAgain = false; fixRaiders(); }
+    }
   }
 
   // the character itself, never the off-spec view; auto: the roster refresh may update it while you're away (Settings)
