@@ -78,6 +78,9 @@ def main():
                 broken.append('%s %s: %d items before, %d now' % (key, rl['name'], len(old_r[lk]['items']), len(rl['items'])))
             else:
                 lines = changes(old_r[lk]['items'], rl['items'])
+                if (rl.get('tab') or '') != (old_r[lk].get('tab') or ''):
+                    lines.insert(0, '- **Name:** the guide calls this ranking *%s*%s.' % (
+                        rl.get('tab') or rl['name'], ' (was *%s*)' % old_r[lk]['tab'] if old_r[lk].get('tab') else ''))
                 if lines:
                     sections.append('### %s, %s\n%s\n\n%s' % (title, rl['name'], head, '\n'.join(lines)))
         for lk, rl in old_r.items():

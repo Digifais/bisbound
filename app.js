@@ -3397,7 +3397,7 @@
   function listCard() {
     const lists = raidLists(C), cur = listOf(C);
     const opts = [['pre', 'Pre-raid', "Gear you can get before raiding: dungeons, quests, crafting, reputation. The guide's pre-raid ranking."]]
-      .concat(Object.entries(lists).map(([k, l]) => [k, l.name, `Raid loot and the pre-raid pieces still worth it, as the guide ranks them for raiding (Wowhead calls it “${l.tab}”).`]));
+      .concat(Object.entries(lists).map(([k, l]) => [k, l.name, `Raid loot and the pre-raid pieces still worth it, as the guide ranks them for raiding${l.tab ? ` (Wowhead calls it “${l.tab}”)` : ''}.`]));
     return `<section class="frame">
         <div class="frame-title">Gear list for ${esc(C.name)}<small>Which of the guide's lists your slots, bar and loot plan follow</small></div>
         ${opts.length > 1 ? `<div role="radiogroup" aria-label="Gear list">

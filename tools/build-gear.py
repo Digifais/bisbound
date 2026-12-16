@@ -785,9 +785,9 @@ def main():
         # that name), and an item that asks for a PvP rank in its tooltip ("Requires Grand Marshal / High Warlord (Rank
         # 14)") comes from PvP. An item Wowhead has no tooltip for is left to build_list, which reports it.
         raid_of = {r['id'] for r in rows if raid_drop(r)} | loot_ids
-        raid_set = next((its for n, its in [(n, [(i, s, src) for i, src, s in its]) for n, its in sets]
-                         + [(n, [(i, s, None) for i, s in its]) for n, its in planners]
-                         if not PRE_SET.search(n) and len({i for i, _, _ in its} & raid_of) >= 3), [])
+        raid_name, raid_set = next(((n, its) for n, its in [(n, [(i, s, src) for i, src, s in its]) for n, its in sets]
+                                    + [(n, [(i, s, None) for i, s in its]) for n, its in planners]
+                                    if not PRE_SET.search(n) and len({i for i, _, _ in its} & raid_of) >= 3), ('', []))
         raid_ids = {i for i, _, _ in raid_set}
         in_tables = {r['id'] for r in rows}
         items.update(fetch_all('item', {i for i, _, _ in raid_set} - set(items)))
@@ -879,7 +879,11 @@ def main():
             raid_list.append({'id': i, 'sec': '', 'sslot': s, 'r': 'BiS', 'note': '', 'tab': None, 'base': None,
                               'src': parse_source(src) if src else {'k': 'pvp'} if pvp else {'k': 'other'}, 'fac': None, 'cell': [], 'tbl': None,
                               'row': None, 'grade': 5, 'mark': False, 'raid_mark': False, 'pre_only': False})
-        out[key]['raids'] = {lk: {'name': 'Phase %s raid' % phase if phase else 'Raid', 'tab': ' / '.join(names),
+        # tab: what the guide calls its raid ranking (its raid tabs, else its raid gear set: "Raid BiS", "Tier 1 BiS", a
+        # heading up to "for": "Raid Best In Slot Gear [for Holy Paladin in WoW: Forever]"). The phase and the list's key
+        # come from the tabs and named sets only, so a character's chosen list keeps its key.
+        out[key]['raids'] = {lk: {'name': 'Phase %s raid' % phase if phase else 'Raid',
+                                  'tab': ' / '.join(names) or re.sub(r'\s+for\s.*$', '', raid_name),
                                   'items': build_list(key, raid_list)}}
         print(f'{key:22} pre-raid {len(out[key]["items"])} items, {out[key]["raids"][lk]["name"]} {len(out[key]["raids"][lk]["items"])} items', file=sys.stderr)
 
