@@ -84,9 +84,23 @@
  *
  * Discord: the BiSbound bot posts the guild's events in a channel, with buttons to sign up (Coming, Late, Tentative,
  * Bench, Absent), and keeps each post up to date: the line-up by role, bench, tentative and absent, as on the site.
- * Players link their Discord account to BiSbound once (the first button they click asks for it); a sign-up from Discord
- * is saved as the player themself, so firestore.rules check it as on the site. It only signs up a player whose last
- * sign-in on the site is at most 14 days old (the rules' guild check). Setting it up:
+ * Players link their Discord account to BiSbound once (the first button they click asks for it); for a linked player a
+ * sign-up from Discord is saved as the player themself, so firestore.rules check it as on the site. It only signs up a
+ * linked player whose last sign-in on the site is at most 14 days old (the rules' guild check).
+ * Discord-only players: guild members who don't sign in to BiSbound (no Battle.net sign-in at all) can still sign up with
+ * the buttons, once the officers' channel is set up (step 6). They click "Sign up without BiSbound" and give their
+ * character's first and last name (and the others they raid with); the worker looks them up on Battle.net and files a
+ * request (members/discord-<Discord id>, pending) that officers see on BiSbound (Guild → Manage) and in the officers'
+ * channel, with Let in / Decline buttons for officers who linked their Discord account (and signed in on BiSbound within
+ * 14 days). Letting in is written as the officer, so firestore.rules check they are one. Their sign-ups are written by
+ * the bot, within narrow rules: only as one of the characters an officer let them in with, while the guild roster has
+ * them. Each day at 04:45 UTC (and when one signs up after a day without) the worker checks the guild roster on
+ * Battle.net: when none of their characters is on it they can't sign up any more (their entry and past sign-ups stay
+ * until an officer removes them); with Raider rank or higher (RAIDER_RANK) they may sign up for Raiders-only events.
+ * While it's off, that round asks Battle.net nothing and only deletes what Blizzard's 30 days ask (what a check found,
+ * once 25 days old). /bisbound lets them delete their data, or link a BiSbound account (with a sign-in on the site at
+ * most 14 days old), which moves their sign-ups for open events to it. No soft reserves, absences, notes or raid groups
+ * from Discord for them. Setting it up:
  *   1. https://discord.com/developers/applications: New Application, "BiSbound". Under Installation set Install Link to
  *      None; under Bot turn Public Bot off. Copy the Application ID and Public Key (General Information) and the bot's
  *      token (Bot: Reset Token) into the variables above.
@@ -103,15 +117,36 @@
  *      from Raiders only, its post moves to the other channel. Who may sign up is the in-game rank (firestore.rules),
  *      not the Discord role: the channel only decides who sees the post.
  *   5. The Cron Trigger every 15 minutes (see Clean-up): it posts events 14 days ahead, closes sign-ups on the posts,
- *      sends the reminders and deletes them after the event.
+ *      sends the reminders and deletes them after the event; on the round at 04:45 UTC, the Discord-only players' roster
+ *      check.
+ *   6. For Discord-only players: type /bisbound-setup officers:True in a private officers' channel (keep @everyone out):
+ *      their requests come there, and the bot starts offering "Sign up without BiSbound". officers:True off:True turns
+ *      it off (their data stays; they can't sign up while it's off; the requests posted in that channel are deleted).
  * POST /discord: what players click (Discord signs each request). GET /discord/register: step 3. From the site, with
  * the header Authorization: Bearer <Firebase ID token>: POST /discord/link { code } links the Discord account in a
- * "Link to BiSbound" button's code (the site's #dlink=<code>); without a code it renews the link after a sign-in.
+ * "Link to BiSbound" button's code (the site's #dlink=<code>); without a code it renews the link after a sign-in. For a
+ * Discord-only player it also moves their sign-ups for open events to the account and deletes the Discord-only entry
+ * (the answer then has moved: [event ids], up to 16, and lost: how many open ones didn't move); with a sign-in older
+ * than 14 days it refuses (403 stale) and moves nothing.
  * POST /discord/sync { eids: [event ids] }: the site changed these events or their sign-ups (answers 202 at once).
- * Firestore, under guilds/{gid}: bot/config (settings; members can read it), bot/hook and bot/rhook (the webhooks of
- * the channel for everyone and the Raider channel: only the bot),
- * dposts/{eid} (the post of each event) and dlinks/{Discord id} (whose BiSbound account: { uid, name, dname, claims,
- * seen }). The bot signs in as "svc-discord" (claim discord: true).
+ * POST /discord/vouch { did, names?, main? }: an officer (signed in within 14 days) lets a Discord-only player in, or
+ * changes their characters (1-5 first and last names; main: their main)  →  { ok, found: [{ name, cls, raider }],
+ * missing, main }; 403 officer, 404 roster (none in the guild on Battle.net: missing) or gone (no such request), 409
+ * taken (another Discord-only player has that character: name), 502 firestore or blizzard. With { did, act: declined |
+ * removed | blocked, name? } instead (the site did that): the officers' notice says so, and a declined or removed
+ * player's Blizzard ids go  →  { ok }; 409 state when the member document doesn't match.
+ * Firestore, under guilds/{gid}: bot/config (settings; members can read it), bot/hook, bot/rhook and bot/ohook (the
+ * webhooks of the channel for everyone, the Raider channel and the officers' channel: only the bot), bot/donly (only the
+ * bot: the guild's Battle.net link and the Blizzard ids of Discord-only players' characters, for the roster check; an id
+ * not found on the roster for 28 days is deleted, and one whose id went is looked up by name again; and notes, each
+ * request's notice in the officers' channel with the webhook that posted it, which goes when the player deletes their
+ * data or links an account, or at the daily check once their member document is gone or the feature is off; a webhook
+ * stays while a notice needs it),
+ * dposts/{eid} (the post of each event) and dlinks/{Discord id} (whose
+ * BiSbound account: { uid, name, dname, claims, seen }; a Discord-only player's: { uid: discord-<id>, kind: discord,
+ * name, dname, last (the character and spec they last signed up with) }), and
+ * members/discord-<id> (a Discord-only player: their request, then the characters an officer let them in with and what
+ * the roster check found). The bot signs in as "svc-discord" (claim discord: true).
  */
 
 const REGIONS = ['us', 'eu', 'kr', 'tw'];
@@ -163,8 +198,8 @@ export default {
     }
 
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    // the site: link a Discord account, or say what changed
-    if (path === '/discord/link' || path === '/discord/sync') {
+    // the site: link a Discord account, say what changed, or let a Discord-only player in
+    if (path === '/discord/link' || path === '/discord/sync' || path === '/discord/vouch') {
       if (req.method !== 'POST') return reply(405, { error: 'method' });
       if (!allowed.includes(origin)) return reply(403, { error: 'origin' });
       if (!discordReady(env)) return reply(404, { error: 'not-configured' });
@@ -177,6 +212,12 @@ export default {
         const eids = (Array.isArray(body.eids) ? body.eids : []).filter(x => typeof x === 'string' && /^[\w-]{1,100}$/.test(x)).slice(0, 12);
         for (const eid of eids) ctx.waitUntil(queueSync(env, eid));
         return reply(202, { ok: true });
+      }
+      if (path === '/discord/vouch') {
+        try { const [st, out] = await vouchFromSite(env, who, body); return reply(st, out); } catch (e) {
+          console.log('discord vouch:', String((e && e.message) || e));
+          return reply(502, { error: e && e.blizzard ? 'blizzard' : 'firestore' });
+        }
       }
       try { const [st, out] = await linkFromSite(env, who, body); return reply(st, out); } catch (e) {
         console.log('discord link:', String((e && e.message) || e));
@@ -248,7 +289,8 @@ export default {
 
   // The Cron Trigger: once a day (a trigger at a set hour, or the 04:00 UTC run of one every 15 minutes) delete
   // Battle.net data past its expiry; at 04:15 and 16:15 UTC start the guide check on GitHub, and at half past every hour
-  // the roster refresh; every 15 minutes the Discord bot's round. A failed run throws, so it shows as an error under the worker's past cron events (and in its logs).
+  // the roster refresh; every 15 minutes the Discord bot's round, and at 04:45 UTC with it the Discord-only players'
+  // roster check (a round that starts nothing on GitHub). A failed run throws, so it shows as an error under the worker's past cron events (and in its logs).
   async scheduled(event, env) {
     const at = new Date(event.scheduledTime || Date.now());
     const daily = /^\d+$/.test(String(event.cron || '').trim().split(/\s+/)[1] || '');
@@ -275,8 +317,18 @@ export default {
     }
     if (!daily && discordReady(env)) {
       try {
-        const c = await botCtx(env);
-        const r = await syncAll(env, { ...c, left: 42 - github });
+        const check = at.getUTCHours() === 4 && quarter === 3;
+        const c = await botCtx(env, check ? ['bot/donly', 'bot/ohook'] : []);
+        let used = 0; // requests the roster check used, which the round can't use
+        if (check && (c.cfg.donly || c.more[0])) { // (turned off: no roster check, but Blizzard's 30 days still hold for what's kept)
+          try {
+            const r = await dailyCheck(env, c, c.more[0], c.more[1], Date.now(), !!c.cfg.donly);
+            used = r.used;
+            if (c.cfg.donly) console.log(`discord-only: ${r.checked} checked, ${r.off} not on the roster`);
+            if (r.error) errors.push(`discord-only check: ${r.error}`);
+          } catch (e) { used = (e && e.used) || CHECK_MAX; errors.push(`discord-only check failed: ${noIds((e && e.message) || e)}`); }
+        }
+        const r = await syncAll(env, { ...c, left: 42 - github - used });
         if (r.posted || r.synced || r.reminded || r.more) console.log('discord', JSON.stringify(r));
       } catch (e) { errors.push(`discord: ${String((e && e.message) || e)}`); }
     }
@@ -417,17 +469,22 @@ const ROSTER_MS = 10 * 60 * 1000;
 async function guildRankOf(env, s, region, bearer) {
   const g = s && s.guild;
   if (!g || s.id == null || region !== guildRegion(env) || !sameName(g.name, guildName(env))) return null;
-  const key = (g.key && g.key.href) || String(g.id);
-  let hit = rosters.get(key);
-  if (!hit || Date.now() - hit.at > ROSTER_MS) {
-    const list = await rosterOf(g, region, bearer);
+  const list = await rosterByHref(env, bearer, g.key && g.key.href);
+  if (!list) return null;
+  const r = (list.find(x => x.id === s.id) || {}).rank;
+  return Number.isInteger(r) && r >= 0 && r <= 9 ? r : null;
+}
+// The guild's roster from its link (in the guild's region), kept ROSTER_MS; null when Blizzard has none.
+const rosterFresh = href => { const hit = rosters.get(href); return !!hit && Date.now() - hit.at <= ROSTER_MS; };
+async function rosterByHref(env, bearer, href) {
+  if (!href) return null;
+  if (!rosterFresh(href)) {
+    const list = await rosterOf({ key: { href } }, guildRegion(env), bearer);
     if (!list) return null;
     if (rosters.size > 20) rosters.clear();
-    hit = { at: Date.now(), list };
-    rosters.set(key, hit);
+    rosters.set(href, { at: Date.now(), list });
   }
-  const r = (hit.list.find(x => x.id === s.id) || {}).rank;
-  return Number.isInteger(r) && r >= 0 && r <= 9 ? r : null;
+  return rosters.get(href).list;
 }
 
 // Talent sets, small: which set is active, the points in each tree and the talents that have points. Names come as
@@ -464,7 +521,7 @@ async function getToken(env) {
     },
     body: 'grant_type=client_credentials',
   });
-  if (!res.ok) throw new Error('token ' + res.status);
+  if (!res.ok) throw blizzardError('token ' + res.status);
   const t = await res.json();
   token = { value: t.access_token, until: Date.now() + Math.max(60, (t.expires_in || 3600) - 300) * 1000 };
   return token.value;
@@ -570,7 +627,6 @@ async function guildCheck(env, list) {
   if (!list) return { gerr: 'profile' };
   const name = guildName(env), region = guildRegion(env);
   const officerRank = /^\d{1,2}$/.test(String(env.OFFICER_RANK || '').trim()) ? Number(env.OFFICER_RANK) : 1;
-  const raiderRank = /^\d{1,2}$/.test(String(env.RAIDER_RANK || '').trim()) ? Number(env.RAIDER_RANK) : 2;
   const mine = list.filter(c => c.r === region && c.h).sort((a, b) => b.l - a.l).slice(0, GUILD_CHECKS);
   if (!mine.length) return {};
   let bearer;
@@ -588,8 +644,11 @@ async function guildCheck(env, list) {
     if (!best || rank < best.rank) best = { rank, c: h.c };
   }
   const bis = best.rank === 0 ? 'owner' : best.rank <= officerRank ? 'officer' : 'member';
-  return { guild: name, bis, raid: best.rank <= raiderRank, gchar: `${best.c.n} ${best.c.s}`.slice(0, 40) };
+  return { guild: name, bis, raid: best.rank <= raiderRank(env), gchar: `${best.c.n} ${best.c.s}`.slice(0, 40) };
 }
+// In-game ranks up to this number are Raiders (RAIDER_RANK, default 2); the officers' and the leader's are lower numbers.
+const raiderRank = env => (/^\d{1,2}$/.test(String(env.RAIDER_RANK || '').trim()) ? Number(env.RAIDER_RANK) : 2);
+const blizzardError = what => Object.assign(new Error(`blizzard ${what}`), { blizzard: true });
 
 // A guild's roster [{ id, name, rank }] from the guild a character summary names; null when Blizzard has none.
 async function rosterOf(g, region, bearer) {
@@ -607,6 +666,40 @@ async function rosterOf(g, region, bearer) {
   return r.members.map(m => ({ id: m && m.character && m.character.id, name: m && m.character && m.character.name, rank: m && Number.isInteger(m.rank) ? m.rank : null }))
     .filter(m => m.id != null);
 }
+
+// A typed character name, 'First Last' or 'first-last' (as GET / takes it): { slug, n: the name capitalised }, or null
+// when it isn't a first and last name (or is longer than a name may be on the site).
+function charName(raw) {
+  const parts = String(raw || '').trim().toLowerCase().split(/[\s-]+/).filter(Boolean);
+  if (parts.length !== 2 || !parts.every(p => NAME_PART.test(p))) return null;
+  const n = parts.map(p => p.charAt(0).toUpperCase() + p.slice(1)).join(' ');
+  return n.length <= 40 ? { slug: parts.join('-'), n } : null;
+}
+const CLASS_IDS = { 1: 'warrior', 2: 'paladin', 3: 'hunter', 4: 'rogue', 5: 'priest', 7: 'shaman', 8: 'mage', 9: 'warlock', 11: 'druid' };
+// One character by name, in the guild's region: { id, n: its name, c: its class, guild }, or null when Blizzard has no
+// such character. Throws when Blizzard doesn't answer, so "not found" is never a guess.
+async function findChar(env, bearer, name) {
+  const p = charName(name);
+  if (!p) return null;
+  const region = guildRegion(env);
+  let r;
+  try {
+    r = await fetch(`https://${region}.api.blizzard.com/profile/wow/character/${encodeURIComponent(p.slug)}?namespace=profile-forever-${region}&locale=en_US`,
+      { headers: { Authorization: `Bearer ${bearer}` } });
+  } catch { throw blizzardError('unreachable'); }
+  if (r.status === 404) return null;
+  if (!r.ok) { if (r.status === 401) token = null; throw blizzardError(r.status); }
+  const s = await r.json().catch(() => null);
+  if (!s || s.id == null) return null;
+  const k = s.character_class || s.playable_class || {};
+  let c = typeof k.name === 'string' ? k.name.toLowerCase().replace(/\s+/g, '') : '';
+  if (!CLASSES.includes(c)) c = CLASS_IDS[k.id] || null;
+  const n = typeof s.name === 'string' && typeof s.surname === 'string' && s.name && s.surname ? `${s.name} ${s.surname}` : p.n;
+  return { id: s.id, n: n.slice(0, 40), c, guild: s.guild || null };
+}
+// Is it in the site's guild (with a class the site knows)? And the guild's Battle.net link, from its summary.
+const inGuildChar = (env, f) => !!(f && f.c && f.guild && sameName(f.guild.name, guildName(env)));
+const guildHref = (env, f) => { const u = blizzardUrl(f && f.guild && f.guild.key && f.guild.key.href, guildRegion(env), '/data/wow/guild/'); return u ? u.href : null; };
 
 // GET /guild: one character's guild and rank, to check the setup.
 async function guildLookup(env, region, slug) {
@@ -741,8 +834,9 @@ async function customToken(env, uid, claims) {
 // ─── Discord ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 // The BiSbound bot. Discord sends what players click (interactions) to POST /discord; the bot posts in the channel through
 // a webhook it made there (/bisbound-setup), so it needs no connection of its own to Discord. In Firestore it reads and
-// writes as "svc-discord" (claim discord: true), and a sign-up from Discord is saved as the player themself: their
-// Firebase sign-in, made here, so firestore.rules checks it as if they used the site.
+// writes as "svc-discord" (claim discord: true). A linked player's sign-up from Discord is saved as the player themself:
+// their Firebase sign-in, made here, so firestore.rules checks it as if they used the site. A Discord-only player has no
+// sign-in: the bot writes their sign-ups, within the rules' narrow "Discord-only" branches.
 
 const DISCORD_API = 'https://discord.com/api/v10';
 const BOT_UID = 'svc-discord';
@@ -866,11 +960,25 @@ async function firestore(env, uid, claims) {
       if (!r.ok) await fail(`query ${coll}`, r);
       return (await r.json()).filter(x => x && x.document).map(x => doc(x.document));
     },
-    // the whole document; with merge only the fields given
-    async set(path, data, { merge = false } = {}) {
-      const mask = merge ? '?' + Object.keys(data).map(k => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&') : '';
-      const r = await call(`${base}/${path}${mask}`, { method: 'PATCH', body: JSON.stringify({ fields: toFields(data) }) });
+    // the whole document; with merge only the fields given; with mask only these field paths (one in the mask but not
+    // in data is deleted)
+    async set(path, data, { merge = false, mask = null } = {}) {
+      const paths = mask || (merge ? Object.keys(data) : null);
+      const q = paths ? '?' + paths.map(k => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&') : '';
+      const r = await call(`${base}/${path}${q}`, { method: 'PATCH', body: JSON.stringify({ fields: toFields(data) }) });
       if (!r.ok) await fail(`set ${path}`, r);
+    },
+    // several writes in one request, all or none: { del: path }, or { path, data, mask?, exists? } (exists: only if
+    // the document is there)
+    async commit(writes) {
+      if (!writes.length) return;
+      const body = { writes: writes.map(w => (w.del ? { delete: `${root}/${w.del}` } : {
+        update: { name: `${root}/${w.path}`, fields: toFields(w.data) },
+        ...(w.mask ? { updateMask: { fieldPaths: w.mask } } : {}),
+        ...(w.exists ? { currentDocument: { exists: true } } : {}),
+      })) };
+      const r = await call(`${base}:commit`, { method: 'POST', body: JSON.stringify(body) });
+      if (!r.ok) await fail('commit', r);
     },
     // only if it isn't there yet: false when it is
     async create(parent, coll, id, data) {
@@ -899,9 +1007,11 @@ async function botCtx(env, more = []) {
 // Where an event's post goes: the Raider channel for a Raiders-only event (none without one), else the channel for everyone
 const hookOf = (c, ev) => (ev && ev.raiders ? c.rhook : c.hook) || null;
 const hookById = (c, id) => [c.hook, c.rhook].find(h => h && h.id === id) || null;
-// Does a Discord link's player see Raiders-only events? As firestore.rules isRaider(), from the claims of their last sign-in.
+// Does a Discord link's player see Raiders-only events? As firestore.rules isRaider(), from the claims of their last
+// sign-in; a Discord-only player (m: their member document) while the roster check gives them Raider rank.
 const WEBMASTER = 'bnet-131962126'; // firestore.rules isWebmaster()
-const raiderLink = l => !!l && (l.uid === WEBMASTER || (l.claims && (l.claims.raid === true || ['owner', 'officer'].includes(l.claims.bis))));
+const raiderLink = (l, m) => !!l && (isDiscordUid(l.uid) ? !!m && m.status === 'member' && m.raid === true && m.until > Date.now()
+  : l.uid === WEBMASTER || (l.claims && (l.claims.raid === true || ['owner', 'officer'].includes(l.claims.bis))));
 
 // Discord's API. A webhook's own address needs no bot token. Asked to slow down, it waits once.
 async function dapi(env, method, path, body, bot = true) {
@@ -966,8 +1076,21 @@ async function interaction(req, env, ctx) {
     if (i.data.name === CMD_SETUP) return later(env, ctx, i, () => setupCommand(env, i, user));
     if (i.data.name === CMD_ME) return later(env, ctx, i, () => meCommand(env, user));
   }
+  // the "Sign up without BiSbound" form, sent
+  if (i.type === 5 && i.data && i.data.custom_id === 'dm') return later(env, ctx, i, () => requestDiscord(env, i, user));
   if (i.type === 3 && i.data) {
-    const [kind, eid, status] = String(i.data.custom_id || '').split(':');
+    const id = String(i.data.custom_id || '');
+    if (id === 'dq') return dreply(DQ_MODAL); // the form, at once
+    // Let in / Decline on the officers' notice: the answer only the officer sees; the notice changes when it acted
+    const v = /^v([ax]):(\d{5,25})$/.exec(id);
+    if (v) return later(env, ctx, i, () => officerAct(env, i, user, v[2], v[1] === 'a'));
+    // /bisbound's "Delete my data" for a Discord-only player: asks first, then the answer replaces that message
+    if (id === 'fg:ask') {
+      return dreply({ type: 7, data: { content: 'Delete your sign-ups, characters and Discord link from BiSbound? This can\'t be undone. (If an officer blocked you, the block stays.)',
+        components: [{ type: 1, components: [{ type: 2, style: 4, label: 'Delete my data', custom_id: 'fg:yes' }] }], allowed_mentions: { parse: [] } } });
+    }
+    if (id === 'fg:yes') return later(env, ctx, i, () => forget(env, user), true);
+    const [kind, eid, status] = id.split(':');
     if (/^[\w-]{1,100}$/.test(eid || '') && SU_STATUS[status]) {
       // a button on a post: the answer comes as a message only they see; the character menu changes that message
       if (kind === 'su') return later(env, ctx, i, () => signUp(env, user, eid, status));
@@ -985,6 +1108,7 @@ function later(env, ctx, i, work, update = false) {
       console.log('discord:', String((e && e.stack) || e));
       out = { content: 'Something went wrong on BiSbound\'s side. Try again in a minute, or use the site.', components: [siteRow()] };
     }
+    if (typeof out.content === 'string' && out.content.length > 2000) out = { ...out, content: `${out.content.slice(0, 1999)}…` }; // Discord's limit
     const r = await dapi(env, 'PATCH', `/webhooks/${env.DISCORD_APP_ID}/${i.token}/messages/@original`,
       { content: '', embeds: [], components: [], allowed_mentions: { parse: [] }, ...out }, false);
     if (!r.ok) console.log('discord answer:', r.status, (await r.text()).slice(0, 300));
@@ -992,10 +1116,16 @@ function later(env, ctx, i, work, update = false) {
   return dreply(update ? { type: 6 } : { type: 5, data: { flags: 64 } });
 }
 const siteRow = eid => ({ type: 1, components: [{ type: 2, style: 5, label: 'Open BiSbound', url: eid ? evUrl(eid) : SITE }] });
-async function linkAnswer(env, user, why) {
+const keepsButton = () => ({ type: 2, style: 5, label: 'What BiSbound keeps', url: PRIVACY });
+// "Link to BiSbound"; with Discord-only sign-ups on (cfg.donly), also "Sign up without BiSbound".
+async function linkAnswer(env, user, why, cfg) {
+  const donly = !!(cfg && cfg.on && cfg.donly);
+  const row = [{ type: 2, style: 5, label: 'Link to BiSbound', url: `${SITE}#dlink=${await linkCode(env, user)}` }];
+  if (donly) row.push({ type: 2, style: 2, label: 'Sign up without BiSbound', custom_id: 'dq' }, keepsButton());
   return {
-    content: `${why}\nThe button opens BiSbound, where you sign in (if you aren't already) and confirm it's you. You do this once.`,
-    components: [{ type: 1, components: [{ type: 2, style: 5, label: 'Link to BiSbound', url: `${SITE}#dlink=${await linkCode(env, user)}` }] }],
+    content: `${why}\n${donly ? '"Link to BiSbound"' : 'The button'} opens BiSbound, where you sign in (if you aren't already) and confirm it's you. You do this once.`
+      + (donly ? '\nNo BiSbound account? Sign up without one: an officer lets you in, then the buttons here work for you.' : ''),
+    components: [{ type: 1, components: row }],
   };
 }
 
@@ -1004,7 +1134,8 @@ async function signUp(env, user, eid, status, choice) {
   const c0 = await botCtx(env, [`dlinks/${user.id}`]);
   const { g, cfg, more: [link] } = c0;
   if (!cfg.on) return { content: 'Signing up from Discord is off. Sign up on BiSbound.', components: [siteRow(eid)] };
-  if (!link) return linkAnswer(env, user, 'First link your Discord account to your BiSbound account, then click the button again.');
+  if (link && isDiscordUid(link.uid)) return signUpDiscord(env, c0, user, link, eid, status, choice);
+  if (!link) return linkAnswer(env, user, 'First link your Discord account to your BiSbound account, then click the button again.', cfg);
   if (Date.now() - (link.seen || 0) > LINK_MS) {
     return { content: 'Your last sign-in on BiSbound is more than 14 days ago. Open BiSbound and sign in (it checks you\'re still in the guild), then click again.', components: [siteRow(eid)] };
   }
@@ -1052,10 +1183,14 @@ async function signUp(env, user, eid, status, choice) {
       throw e;
     }
   }
-  // the post shows it now; and where that puts them
-  const done = await syncEvent(env, c0, eid, { ev });
-  const sus = (done && done.sus) || await c0.bot.query(g, 'signups', [['eid', '==', eid]]);
-  const mine = sus.find(x => x.uid === link.uid);
+  return signedUp(env, c0, link.uid, eid, ev, undefined, status, c, spec, options, true);
+}
+// The answer after a sign-up: the post shows it now, and where that puts them (and, with more than one option, a menu
+// to bring another character). site: with the "Open BiSbound" button (not for Discord-only players).
+async function signedUp(env, c0, uid, eid, ev, post, status, c, spec, options, site) {
+  const done = await syncEvent(env, c0, eid, { ev, post });
+  const sus = (done && done.sus) || await c0.bot.query(c0.g, 'signups', [['eid', '==', eid]]);
+  const mine = sus.find(x => x.uid === uid);
   const lu = lineupOf(ev, sus);
   let word = SU_STATUS[status], extra = '';
   if (mine && status !== 'no') {
@@ -1067,7 +1202,7 @@ async function signUp(env, user, eid, status, choice) {
     components: [],
   };
   if (options.length > 1 && status !== 'no') out.components.push(charMenu(eid, status, options, 'Bring another character'));
-  out.components.push(siteRow(eid));
+  if (site) out.components.push(siteRow(eid));
   return out;
 }
 function charMenu(eid, status, options, placeholder) {
@@ -1081,24 +1216,59 @@ function charMenu(eid, status, options, placeholder) {
 
 // /bisbound: your link, and the next events with your answer.
 async function meCommand(env, user) {
-  const c = await botCtx(env, [`dlinks/${user.id}`]);
-  const { bot, g, cfg, more: [link] } = c;
-  if (!link) return linkAnswer(env, user, 'Link your Discord account to your BiSbound account, to sign up for events with the buttons here.');
+  const c = await botCtx(env, [`dlinks/${user.id}`, `members/discord-${user.id}`]);
+  const { bot, g, cfg, more: [link0, dm] } = c;
+  const m = dm && dm.via === 'discord' ? dm : null; // a Discord-only player's member document
+  const link = link0 || (m ? { id: String(user.id), uid: m.id } : null); // (an officer may have removed only the link)
+  if (!link) return linkAnswer(env, user, 'Link your Discord account to your BiSbound account, to sign up for events with the buttons here.', cfg);
+  const donly = isDiscordUid(link.uid);
+  if (donly && !m) return linkAnswer(env, user, 'BiSbound has no request from you any more.', cfg);
   const now = Date.now();
-  const evs = await bot.query(g, 'events', [['start', '>=', now]]);
-  const next = evs.filter(e => e.signup && e.start - now < POST_AHEAD && (!e.raiders || raiderLink(link))).sort((a, b) => a.start - b.start).slice(0, 8);
-  const got = await bot.getAll(next.flatMap(e => [`${g}/signups/${e.id}_${link.uid}`, `${g}/dposts/${e.id}`]));
-  const lines = next.map((e, n) => {
-    const s = got[2 * n], p = got[2 * n + 1];
-    const hook = hookOf(c, e);
-    const where = p && p.msg && !p.gone && hook && p.hook === hook.id ? jumpUrl(hook, p) : evUrl(e.id);
-    return `[${e.title}](${where}) <t:${sec(e.start)}:f>: ${s ? `**${SU_STATUS[s.status] || s.status}**` : now < closesAt(e) ? 'not answered' : 'sign-ups closed'}`;
-  });
+  // the next events (for a Discord-only player only once let in)
+  const lines = [];
+  if (!donly || m.status === 'member') {
+    const evs = await bot.query(g, 'events', [['start', '>=', now]]);
+    // (a Discord-only player answers Raiders-only events only with the buttons, so only when the bot posts them)
+    const next = evs.filter(e => e.signup && e.start - now < POST_AHEAD && (!e.raiders || (raiderLink(link, m) && (!donly || c.rhook)))).sort((a, b) => a.start - b.start).slice(0, 8);
+    const got = await bot.getAll(next.flatMap(e => [`${g}/signups/${e.id}_${link.uid}`, `${g}/dposts/${e.id}`]));
+    lines.push(...next.map((e, n) => {
+      const s = got[2 * n], p = got[2 * n + 1];
+      const hook = hookOf(c, e);
+      const where = p && p.msg && !p.gone && hook && p.hook === hook.id ? jumpUrl(hook, p) : evUrl(e.id);
+      return `[${clip(e.title, 60)}](${where}) <t:${sec(e.start)}:f>: ${s ? `**${SU_STATUS[s.status] || s.status}**` : now < closesAt(e) ? 'not answered' : 'sign-ups closed'}`;
+    }));
+  }
+  // the events, as many as fit in Discord's 2000 characters with the rest of the answer (room: what the rest leaves)
+  const eventsIn = room => {
+    const out = [];
+    for (const l of lines) { if ([...out, l].join('\n').length + 2 > room) break; out.push(l); }
+    return `\n\n${out.length ? out.join('\n') + (out.length < lines.length ? '\n…' : '') : lines.length ? '…' : 'No events with sign-ups in the next two weeks.'}`;
+  };
+  if (donly) {
+    const onRoster = m.until > now;
+    const chars = Object.entries(m.chars || {}).sort(([, a], [, b]) => (b.n === m.name) - (a.n === m.name) || String(a.n).localeCompare(String(b.n)))
+      .map(([cid, x]) => `${x.n} (${clsName(x.c)}${(m.gone || []).includes(cid) ? ', not on the roster' : ''})`);
+    const head = m.status === 'pending' ? `Waiting for an officer to let you in, as ${(m.ask || []).join(', ') || 'your characters'}.`
+      : m.status === 'blocked' ? 'An officer hasn\'t let you in.'
+      : `Signing up through Discord as **${m.name}**: ${chars.join(', ')}.`
+        + (!onRoster ? `\n**Not on the guild roster right now:** none of your characters is in ${guildName(env)} on Battle.net (it only sees a guild change after you log out of the game). Ask an officer if that's wrong.`
+          : m.raid ? ' Raider rank on the guild roster.' : '');
+    const canLink = m.status !== 'blocked';
+    const pre = head + (cfg.donly ? '' : '\nSigning up from Discord without BiSbound is off at the moment.');
+    const post = canLink ? '\n\nGot a BiSbound account now? "Link to BiSbound" links it: your sign-ups for events still open move to it.' : '';
+    return {
+      content: pre + (m.status === 'member' ? eventsIn(1990 - pre.length - post.length) : '') + post,
+      components: [{ type: 1, components: [
+        ...(canLink ? [{ type: 2, style: 5, label: 'Link to BiSbound', url: `${SITE}#dlink=${await linkCode(env, user)}` }] : []),
+        { type: 2, style: 4, label: 'Delete my data from BiSbound', custom_id: 'fg:ask' }, keepsButton(),
+      ] }],
+    };
+  }
   const stale = now - (link.seen || 0) > LINK_MS;
+  const pre = `Linked to BiSbound as **${link.name}**. To unlink, go to Settings on BiSbound.`
+    + (stale ? '\n**Your last sign-in on BiSbound is more than 14 days ago:** open the site once to keep signing up from here.' : '');
   return {
-    content: `Linked to BiSbound as **${link.name}**. To unlink, go to Settings on BiSbound.`
-      + (stale ? '\n**Your last sign-in on BiSbound is more than 14 days ago:** open the site once to keep signing up from here.' : '')
-      + `\n\n${lines.length ? lines.join('\n') : 'No events with sign-ups in the next two weeks.'}`,
+    content: pre + eventsIn(1990 - pre.length),
     components: [siteRow()],
   };
 }
@@ -1107,9 +1277,12 @@ async function meCommand(env, user) {
 async function setupCommand(env, i, user) {
   if (!i.guild_id || !i.member || (BigInt(i.member.permissions || 0) & 32n) === 0n) return { content: 'Only someone with Manage Server can do this.' };
   const opts = Object.fromEntries(((i.data && i.data.options) || []).map(o => [o.name, o.value]));
-  const c = await botCtx(env);
+  const c = await botCtx(env, ['bot/ohook']);
+  c.ohook = c.more[0];
   const { bot, g, cfg } = c;
   if (cfg.on && cfg.server && cfg.server !== i.guild_id) return { content: 'BiSbound already posts in another Discord server. Run `/bisbound-setup off:True` there first.' };
+  if (opts.raiders && opts.officers) return { content: 'One at a time: `raiders:True` (the Raider channel) or `officers:True` (the officers\' channel).' };
+  if (opts.officers) return officerSetup(env, i, user, c, opts);
   if (opts.raiders) return raiderSetup(env, i, user, c, opts);
   if (opts.off) {
     await bot.set(`${g}/bot/config`, { on: false, by: nameOf(user), at: Date.now() }, { merge: true });
@@ -1118,6 +1291,7 @@ async function setupCommand(env, i, user) {
   const ch = i.channel || {};
   if (![0, 5].includes(ch.type)) return { content: 'Run this in a text channel: BiSbound posts events in the channel where you run it.' };
   if (c.rhook && c.rhook.channel === i.channel_id) return { content: 'This is the channel for Raiders-only events. Run `/bisbound-setup` (without raiders) in the channel everyone sees.' };
+  if (cfg.donly && cfg.ochannel === i.channel_id) return { content: 'This is the officers\' channel. Run `/bisbound-setup` (without officers) in the channel everyone sees.' };
   let hook = c.hook && c.hook.channel === i.channel_id ? c.hook : null;
   if (hook && !(await dapi(env, 'GET', hookUrl(hook), undefined, false)).ok) hook = null; // deleted in Discord
   if (!hook) {
@@ -1161,24 +1335,11 @@ async function raiderSetup(env, i, user, c, opts) {
   const ch = i.channel || {};
   if (![0, 5].includes(ch.type)) return { content: 'Run this in a text channel: BiSbound posts the Raiders-only events in the channel where you run it.' };
   if (i.channel_id === cfg.channel) return { content: 'This is the channel everyone sees. Raiders-only events need a channel of their own that only Raiders and officers can see: run this there.' };
-  let hook = c.rhook && c.rhook.channel === i.channel_id ? c.rhook : null;
-  if (hook && !(await dapi(env, 'GET', hookUrl(hook), undefined, false)).ok) hook = null; // deleted in Discord
-  if (!hook) {
-    const r = await dapi(env, 'POST', `/channels/${i.channel_id}/webhooks`, { name: 'BiSbound' });
-    if (r.status === 403) return { content: 'BiSbound can\'t post here: give it the **Manage Webhooks** permission in this channel, then run this again.' };
-    if (!r.ok) throw new Error(`webhook ${r.status} ${(await r.text()).slice(0, 300)}`);
-    const w = await r.json();
-    hook = { id: w.id, token: w.token, channel: i.channel_id, server: i.guild_id };
-    await bot.set(`${g}/bot/rhook`, hook);
-    if (c.rhook && c.rhook.id !== hook.id) await dapi(env, 'DELETE', hookUrl(c.rhook), undefined, false).catch(() => {}); // the old Raider channel's
-  }
-  // who sees this channel: does it keep @everyone out (the server's default role has the server's own id)?
-  let open = null;
-  const cr = await dapi(env, 'GET', `/channels/${i.channel_id}`);
-  if (cr.ok) {
-    const chan = await cr.json().catch(() => ({}));
-    open = !(chan.permission_overwrites || []).some(o => o && o.id === i.guild_id && (BigInt(o.deny || 0) & 1024n)); // 1024: View Channel
-  }
+  if (cfg.donly && cfg.ochannel === i.channel_id) return { content: 'This is the officers\' channel. Raiders-only events need a channel of their own: run this there.' };
+  const made = await channelHook(env, i, c, c.rhook, 'rhook');
+  if (made.answer) return made.answer;
+  const hook = made.hook;
+  const open = await openChannel(env, i);
   const conf = { rchannel: i.channel_id, rchName: String(ch.name || '').slice(0, 100), rrole: opts.ping ? String(opts.ping) : '', by: nameOf(user), at: Date.now() };
   await bot.set(`${g}/bot/config`, conf, { merge: true });
   const n = await syncAll(env, { ...c, cfg: { ...cfg, ...conf }, rhook: hook, left: 20 }, true); // what this run has left after the above
@@ -1190,6 +1351,656 @@ async function raiderSetup(env, i, user, c, opts) {
     'Reminders follow the settings of the channel for everyone. Run this again to change the ping; `raiders:True off:True` stops it.',
   ];
   return { content: say.join('\n') };
+}
+// The bot's webhook in this channel (bot/<doc>): the one it has, or a new one (the old channel's goes). { hook } or
+// { answer } when Discord doesn't let it.
+async function channelHook(env, i, c, old, doc, keepOld = false) {
+  let hook = old && old.channel === i.channel_id ? old : null;
+  if (hook && !(await dapi(env, 'GET', hookUrl(hook), undefined, false)).ok) hook = null; // deleted in Discord
+  if (hook) return { hook };
+  const r = await dapi(env, 'POST', `/channels/${i.channel_id}/webhooks`, { name: 'BiSbound' });
+  if (r.status === 403) return { answer: { content: 'BiSbound can\'t post here: give it the **Manage Webhooks** permission in this channel, then run this again.' } };
+  if (!r.ok) throw new Error(`webhook ${r.status} ${(await r.text()).slice(0, 300)}`);
+  const w = await r.json();
+  hook = { id: w.id, token: w.token, channel: i.channel_id, server: i.guild_id };
+  await c.bot.set(`${c.g}/bot/${doc}`, hook);
+  if (old && old.id !== hook.id && !keepOld) await dapi(env, 'DELETE', hookUrl(old), undefined, false).catch(() => {}); // the old channel's
+  return { hook };
+}
+// Who sees this channel: does it let @everyone in (the server's default role has the server's own id)? null: unknown.
+async function openChannel(env, i) {
+  const cr = await dapi(env, 'GET', `/channels/${i.channel_id}`);
+  if (!cr.ok) return null;
+  const chan = await cr.json().catch(() => ({}));
+  return !(chan.permission_overwrites || []).some(o => o && o.id === i.guild_id && (BigInt(o.deny || 0) & 1024n)); // 1024: View Channel
+}
+// /bisbound-setup officers:True: this channel gets the requests to sign up from Discord without BiSbound (with Let in /
+// Decline buttons), and the bot starts offering it. Only officers should see it.
+async function officerSetup(env, i, user, c, opts) {
+  const { bot, g, cfg } = c;
+  if (opts.off) {
+    await bot.set(`${g}/bot/config`, { donly: false, ochannel: '', ochName: '', by: nameOf(user), at: Date.now() }, { merge: true });
+    // the requests posted in the officers' channel go: 15 now (within the 50 requests, also if Discord asks it to wait),
+    // the rest (and any Discord didn't let it delete) at the daily check; each webhook goes once none of them needs it
+    const donly = await bot.get(`${g}/bot/donly`);
+    const notes = (donly && donly.notes) || {};
+    const d = await dropNotes(env, notes, Object.keys(notes).slice(0, 15), null, c.ohook ? [c.ohook] : []);
+    if (d.paths.length) await bot.set(`${g}/bot/donly`, d.data, { mask: d.paths });
+    if (c.ohook) await bot.del(`${g}/bot/ohook`);
+    const left = Object.keys(notes).length - d.n + d.kept;
+    return { content: 'Signing up from Discord without BiSbound is off: the bot no longer offers it, and Discord-only players can\'t sign up while it\'s off (their entries and sign-ups stay). '
+      + (left > 0 ? `The requests it posted in the officers' channel are being deleted (${left} left for the next days).` : 'The requests it posted in the officers\' channel are deleted.')
+      + ' Run `/bisbound-setup officers:True` in the officers\' channel to turn it on again.' };
+  }
+  if (!cfg.on || !c.hook) return { content: 'First set up the channel for everyone\'s events: run `/bisbound-setup` there. Then run this in the officers\' channel.' };
+  const ch = i.channel || {};
+  if (![0, 5].includes(ch.type)) return { content: 'Run this in a text channel: BiSbound posts the requests in the channel where you run it.' };
+  if (i.channel_id === cfg.channel) return { content: 'This is the channel everyone sees. The requests need a channel of their own that only officers can see: run this there.' };
+  if (c.rhook && c.rhook.channel === i.channel_id) return { content: 'This is the channel for Raiders-only events. The requests need a channel of their own that only officers can see: run this there.' };
+  // another channel: the old webhook stays while notices it posted need it (dropNotes deletes it after)
+  const notes = c.ohook ? ((await bot.get(`${g}/bot/donly`)) || {}).notes || {} : {};
+  const made = await channelHook(env, i, c, c.ohook, 'ohook', Object.values(notes).some(n => n && n.h === c.ohook.id));
+  if (made.answer) return made.answer;
+  const open = await openChannel(env, i);
+  await bot.set(`${g}/bot/config`, { donly: true, ochannel: i.channel_id, ochName: String(ch.name || '').slice(0, 100), by: nameOf(user), at: Date.now() }, { merge: true });
+  const say = [
+    'Done: requests to sign up from Discord without BiSbound come here, with Let in / Decline buttons for officers who linked their Discord account on BiSbound. They also show on BiSbound under Guild → Manage.',
+    'Turned on: the bot now offers "Sign up without BiSbound". Players give their character\'s name; BiSbound checks it\'s in the guild on Battle.net, and checks the guild roster each day.',
+    open ? '**Check who can see this channel:** it doesn\'t keep @everyone out (View Channel). Only officers should see it: the requests show players\' Discord accounts and characters.'
+      : 'Only who can see this channel sees the requests.',
+    '`officers:True off:True` turns it off.',
+  ];
+  return { content: say.join('\n') };
+}
+
+// ── Discord-only players ──
+// Guild members without a BiSbound account. They ask with the "Sign up without BiSbound" form (their characters'
+// names), an officer lets them in (on BiSbound, or with the buttons in the officers' channel), and from then on the bot
+// writes their sign-ups. Their member document is members/discord-<Discord id>; the Blizzard ids of their characters
+// are only in bot/donly (the bot's own), for the roster check.
+const DONLY_MS = 14 * DAY;   // signing up works this long after the roster check last found one of their characters
+const RID_MS = 28 * DAY - 2 * 36e5; // a Blizzard id the roster check hasn't found for this long is deleted (Blizzard's 30
+                                     // days: the 28th day's check deletes it, or the next day's if that one fails)
+const GHREF_MS = 25 * DAY;   // the guild's Battle.net link is looked up again after this long
+const CHECK_MAX = 30;        // the requests the daily roster check counts as used when it can't say (it fails early)
+const PRIVACY = `${SITE}privacy.html`;
+const isDiscordUid = uid => /^discord-\d{5,25}$/.test(String(uid || ''));
+const ridPath = did => `rid.\`${did}\``; // one player's entry in bot/donly's rid (an all-digits key needs the backquotes)
+const clsName = c => (c ? c.charAt(0).toUpperCase() + c.slice(1) : 'class unknown');
+const md = s => String(s).replace(/[\\*_`~|>[\]]/g, '\\$&'); // a Discord name, shown as it is
+const noIds = s => String(s).replace(/\d{5,}/g, '#');       // an error for the logs, without Discord or Blizzard ids
+const canon = v => (v && typeof v === 'object' && !Array.isArray(v) ? `{${Object.keys(v).sort().map(k => `${k}:${canon(v[k])}`).join(',')}}` : JSON.stringify(v));
+const NO_BNET = { content: 'Battle.net didn\'t answer. Try again in a few minutes.' };
+// A character's id in members/discord-<id>.chars: the worker's own ('d' and 6 letters or digits), never Blizzard's. The
+// same player and name always give the same id, so two officers letting someone in at once write the same ids (in the
+// member document and in bot/donly).
+async function cidOf(did, name, taken) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', enc(`${did}:${String(name).toLowerCase()}`)));
+  for (let k = 0; k + 6 <= h.length; k += 6) {
+    const id = 'd' + Array.from(h.slice(k, k + 6), b => (b % 36).toString(36)).join('');
+    if (!taken.has(id)) return id;
+  }
+  for (;;) {
+    const id = 'd' + Array.from(crypto.getRandomValues(new Uint8Array(6)), b => (b % 36).toString(36)).join('');
+    if (!taken.has(id)) return id;
+  }
+}
+// The officers' notice of a player's request, in bot/donly's notes under their Discord id: { m: the message, h and t:
+// the webhook it was posted with (an earlier officers' channel's, maybe), which is the only way to edit or delete it}.
+// One Discord didn't let the bot delete is kept under "<id>~<message>" (its own key: none overwrites another) with n,
+// the tries so far, and the daily check tries again (NOTE_TRIES in all).
+const notePath = key => `notes.\`${key}\``;
+const noteOf = (hook, m) => ({ m: String(m), h: hook.id, t: hook.token });
+const NOTE_TRIES = 7;
+const notesOf = (notes, did) => Object.keys(notes || {}).filter(k => k === did || k.startsWith(`${did}~`)); // one player's
+const noteHook = n => (n && n.h && n.t ? { id: n.h, token: n.t } : null);
+// The webhook that posted this message (one of the notices in notes), else the officers' channel's.
+const hookFor = (notes, msg, ohook) => noteHook(Object.values(notes || {}).find(n => n && n.m === String(msg))) || ohook;
+// The bot's writes, a few commits at a time: Firestore lets the rules of one commit read at most 20 documents, and a
+// member document costs them up to 2, a sign-up 1 (the bot's own documents none). In order; returns how many commits.
+const readsOf = w => { const p = w.del || w.path; return p.includes('/members/') ? 2 : p.includes('/signups/') ? 1 : 0; };
+async function commitParts(bot, writes, t = null) {
+  let part = [], reads = 0, n = 0;
+  const send = async () => { if (t) t.n++; await bot.commit(part); n++; part = []; reads = 0; };
+  for (const w of writes) {
+    if (part.length && (reads + readsOf(w) > 18 || part.length >= 400)) await send();
+    part.push(w); reads += readsOf(w);
+  }
+  if (part.length) await send();
+  return n;
+}
+// Delete one officers' notice. false when Discord should be asked again later (a 404: already gone, or its webhook is).
+async function dropNotice(env, n) {
+  const hook = noteHook(n);
+  if (!hook || !n.m) return true;
+  const r = await dapi(env, 'DELETE', hookUrl(hook, n.m), undefined, false).catch(() => null);
+  if (r && !r.ok && r.status !== 404) console.log('discord officers\' notice:', r.status);
+  return !!r && (r.ok || (r.status >= 400 && r.status < 500 && r.status !== 429));
+}
+// Delete these notices (keys of bot/donly's notes, from notes as read): the deleted ones go from notes; one Discord
+// didn't let it delete is kept for another try (under "<id>~<message>"), NOTE_TRIES in all. A webhook no notice needs any
+// more is deleted too (a webhook's messages can't be deleted without it, so it stays until then), except keep (the
+// officers' channel's, while it's on); also: webhooks to delete as soon as nothing needs them. { data, paths } for
+// bot/donly (set with mask: paths), used (requests, at most), n (notices tried) and kept (kept for another try).
+async function dropNotes(env, notes, keys, keep = null, also = []) {
+  const data = {}, paths = new Set(), out = new Set();
+  let used = 0, kept = 0;
+  for (const k of keys) {
+    const n = notes[k];
+    if (!n || out.has(k)) continue;
+    used += 2; // (Discord may ask it to wait once)
+    out.add(k); paths.add(notePath(k));
+    if (await dropNotice(env, n)) continue;
+    const tries = (Number(n.n) || 0) + 1;
+    if (tries >= NOTE_TRIES) { console.log(`discord officers' notice: not deleted after ${tries} tries, given up`); continue; }
+    const again = `${String(k).split('~')[0]}~${n.m}`;
+    (data.notes = data.notes || {})[again] = { ...n, n: tries };
+    paths.add(notePath(again)); kept++;
+  }
+  const need = new Set([...Object.entries(notes).filter(([k]) => !out.has(k)).map(([, n]) => n && n.h), ...Object.values(data.notes || {}).map(n => n.h)]);
+  const hooks = new Map([...[...out].map(k => noteHook(notes[k])), ...also].filter(Boolean).map(h => [h.id, h]));
+  for (const h of hooks.values()) {
+    if (need.has(h.id) || (keep && keep.id === h.id)) continue;
+    used += 2;
+    await dapi(env, 'DELETE', hookUrl(h), undefined, false).catch(() => {});
+  }
+  return { data, paths: [...paths], used, n: out.size, kept };
+}
+// Typed names: [{ slug, n }] (each once, at most 5), and the ones that aren't a first and last name.
+function namesOf(list) {
+  const seen = new Set(), ok = [], bad = [];
+  for (const raw of list.map(s => String(s == null ? '' : s).trim()).filter(Boolean)) {
+    const p = charName(raw);
+    if (!p) bad.push(clip(raw, 40));
+    else if (!seen.has(p.slug)) { seen.add(p.slug); ok.push(p); }
+  }
+  return { ok: ok.slice(0, 5), bad: bad.slice(0, 5) };
+}
+// The claims of a site sign-in that firestore.rules look at, to act as that player.
+function claimsOf(who) {
+  const claims = {};
+  if (typeof who.guild === 'string') claims.guild = who.guild;
+  if (typeof who.bis === 'string') claims.bis = who.bis;
+  if (typeof who.raid === 'boolean') claims.raid = who.raid;
+  return claims;
+}
+
+// The "Sign up without BiSbound" button (dq) opens this form; sending it (dm) files the request.
+const DQ_MODAL = { type: 9, data: { custom_id: 'dm', title: 'Sign up without BiSbound', components: [
+  { type: 1, components: [{ type: 4, custom_id: 'main', label: 'Your character (first and last name)', style: 1, min_length: 3, max_length: 40, required: true, placeholder: 'Your character in the guild, as in the game: First Last' }] },
+  { type: 1, components: [{ type: 4, custom_id: 'alts', label: 'Other characters you raid with', style: 1, max_length: 120, required: false, placeholder: 'First Last, First Last' }] },
+] } };
+// The request: their characters in the guild on Battle.net, a pending member document, and a notice in the officers'
+// channel with Let in / Decline. Characters not in the guild aren't kept.
+async function requestDiscord(env, i, user) {
+  const did = String(user.id || '');
+  if (!/^\d{5,25}$/.test(did)) return { content: 'BiSbound doesn\'t know this Discord account.' };
+  const c = await botCtx(env, [`dlinks/${did}`, `members/discord-${did}`, 'bot/donly', 'bot/ohook']);
+  const { bot, g, cfg, more: [link, m, donly, ohook] } = c;
+  if (!cfg.on || !cfg.donly) return { content: 'Signing up from Discord without BiSbound is off.' };
+  if (i.guild_id !== cfg.server) return { content: 'Ask in the guild\'s Discord server.' };
+  if (link && !isDiscordUid(link.uid)) return { content: 'Your Discord account is linked to your BiSbound account already: the buttons work for you.' };
+  const uid = `discord-${did}`, now = Date.now();
+  if (m) {
+    // asked before (if an officer removed only their link, it comes back)
+    if (!link && m.via === 'discord' && m.status !== 'blocked') await bot.set(`${g}/dlinks/${did}`, { uid, kind: 'discord', name: m.name, dname: nameOf(user), at: now });
+    return { content: m.status === 'pending' ? 'You asked already: an officer lets you in.' : m.status === 'member' ? 'You\'re in already: the buttons work for you.' : 'An officer hasn\'t let you in.' };
+  }
+  const vals = {};
+  for (const row of (i.data && i.data.components) || []) {
+    for (const x of (row && (row.components || (row.component ? [row.component] : []))) || []) if (x && x.custom_id) vals[x.custom_id] = String(x.value || '');
+  }
+  const { ok: names, bad } = namesOf([vals.main, ...String(vals.alts || '').split(/[,;\n]+/)]);
+  const badLine = bad.length ? `\nNot a first and last name: ${bad.map(b => `"${md(b)}"`).join(', ')}.` : '';
+  if (!names.length) return { content: `Give your character's first and last name, as in the game.${badLine}` };
+  let got;
+  try {
+    const bearer = await getToken(env);
+    got = await Promise.all(names.map(p => findChar(env, bearer, p.slug)));
+  } catch { return NO_BNET; }
+  const found = got.filter(f => inGuildChar(env, f));
+  const notIn = names.filter((p, k) => !inGuildChar(env, got[k])).map(p => p.n);
+  if (!found.length) return { content: `None of these is in ${guildName(env)} on Battle.net: check the first and last name. Battle.net only sees a guild change after you log out of the game. Nothing was kept.${badLine}` };
+  if (!(await bot.create(g, 'members', uid, { name: nameOf(user), status: 'pending', via: 'discord', ask: found.map(f => f.n), joinedAt: now }))) {
+    return { content: 'You asked already: an officer lets you in.' };
+  }
+  // the notice of a request of theirs from before (declined, say) goes
+  const notes = (donly && donly.notes) || {};
+  const dropped = notes[did] ? await dropNotes(env, notes, [did], ohook) : { data: {}, paths: [] };
+  let note = null;
+  if (ohook) {
+    const made = sec(Number((BigInt(did) >> 22n) + 1420070400000n)); // a Discord id carries when the account was made
+    const joined = Date.parse((i.member && i.member.joined_at) || '');
+    const r = await dapi(env, 'POST', `${hookUrl(ohook)}?wait=true`, {
+      content: `**${md(nameOf(user))}** (<@${did}>) asks to sign up from Discord without BiSbound, as: `
+        + found.map(f => `**${f.n}** (${clsName(f.c)})`).join(' · ')
+        + `\nDiscord account made <t:${made}:D>${Number.isNaN(joined) ? '' : `, in this server since <t:${sec(joined)}:D>`}.`,
+      components: [{ type: 1, components: [
+        { type: 2, style: 3, label: 'Let in', custom_id: `va:${did}` },
+        { type: 2, style: 4, label: 'Decline', custom_id: `vx:${did}` },
+        { type: 2, style: 5, label: 'Manage on BiSbound', url: `${SITE}#guild/manage` },
+      ] }],
+      username: 'BiSbound', avatar_url: `${SITE}icon-192.png`, allowed_mentions: { parse: [] },
+    }, false);
+    const id = r.ok ? String((await r.json().catch(() => ({}))).id || '') : '';
+    if (id) note = noteOf(ohook, id);
+    else console.log('discord officers\' notice:', r.status);
+  }
+  // bot/donly: the guild's Battle.net link (for the roster check) and the notice (so it can be edited and deleted later)
+  const href = guildHref(env, found[0]), dset = { ...dropped.data }, dmask = [...dropped.paths];
+  if (href && ((donly || {}).ghref !== href || !(now - ((donly || {}).gat || 0) < DAY))) { Object.assign(dset, { ghref: href, gat: now }); dmask.push('ghref', 'gat'); }
+  if (note) { dset.notes = { ...(dset.notes || {}), [did]: note }; if (!dmask.includes(notePath(did))) dmask.push(notePath(did)); }
+  if (dmask.length) await bot.set(`${g}/bot/donly`, dset, { mask: dmask });
+  await bot.set(`${g}/dlinks/${did}`, { uid, kind: 'discord', name: nameOf(user), dname: nameOf(user), at: now });
+  return {
+    content: `Asked the officers to let you in as ${found.map(f => `${f.n} (${clsName(f.c)})`).join(', ')}. You'll be able to sign up with the buttons once they do.`
+      + (notIn.length ? `\nNot in ${guildName(env)} on Battle.net, so left out: ${notIn.join(', ')}.` : '') + badLine
+      + '\nBiSbound keeps your Discord account and name, the characters you play and your sign-ups; the guild sees them on BiSbound and in these posts. Changed your mind? Type /bisbound.',
+    components: [{ type: 1, components: [keepsButton()] }],
+  };
+}
+
+// A sign-up button (or the character menu after it) for a Discord-only player: the bot writes it, as one of the
+// characters an officer let them in with, while the roster check finds them.
+async function signUpDiscord(env, c0, user, link, eid, status, choice) {
+  const { bot, g, cfg } = c0;
+  const uid = link.uid, now = Date.now();
+  const [m0, ev, was, post] = await bot.getAll([`${g}/members/${uid}`, `${g}/events/${eid}`, `${g}/signups/${eid}_${uid}`, `${g}/dposts/${eid}`]);
+  if (!cfg.donly) return { content: 'Signing up from Discord without BiSbound is off. Ask an officer.' };
+  if (!m0 || m0.via !== 'discord') return linkAnswer(env, user, 'BiSbound has no request from you any more. Link your Discord account to your BiSbound account, or ask to sign up without one.', cfg);
+  if (m0.status === 'pending') return { content: 'An officer hasn\'t let you in yet.' };
+  if (m0.status !== 'member') return { content: 'An officer hasn\'t let you in.' };
+  let m = m0;
+  // no roster check for a day, or none of their characters on the roster: one now (at most once an hour)
+  if (!(now - (m.chk || 0) < DAY) || (!(m.until > now) && !(now - (m.chk || 0) < 36e5))) {
+    try {
+      const r = await checkMembers(env, c0, [m], await bot.get(`${g}/bot/donly`), now);
+      if (r.error) console.log('discord-only check:', r.error); else m = r.members[0] || m;
+    } catch (e) { console.log('discord-only check failed:', noIds((e && e.message) || e)); }
+  }
+  if (!(m.until > now)) return { content: `None of your characters is in ${guildName(env)} on the guild roster right now (Battle.net only sees a guild change after you log out of the game). Ask an officer if that's wrong.` };
+  if (!ev) return { content: 'This event isn\'t on the calendar any more.' };
+  if (!ev.signup) return { content: `**${ev.title}** has no sign-ups.` };
+  if (now >= closesAt(ev)) return { content: `Sign-ups for **${ev.title}** are closed.` };
+  if (ev.raiders && !m.raid) return { content: 'This event is for Raiders only: none of your characters has Raider rank or higher on the guild roster.' };
+  const options = discordOptions(m);
+  if (!options.length) return { content: 'None of your characters is on the guild roster right now. Ask an officer.' };
+  const find = v => { const [cid, spec] = String(v || '').split('|'); return options.find(([c, s]) => c.charId === cid && s === spec) || null; };
+  let pick = null;
+  if (choice) {
+    pick = find(choice);
+    if (!pick) return { content: 'You can\'t sign up with that character any more. Click the button again.' };
+  } else pick = (was && find(`${was.charId}|${was.spec}`)) || find(link.last) || (options.length === 1 || status === 'no' ? options[0] : null);
+  if (!pick) {
+    return { content: `**${ev.title}** <t:${sec(ev.start)}:f>: which character${status === 'no' ? '' : ' do you bring'}?`, components: [charMenu(eid, status, options, 'Pick a character and spec')] };
+  }
+  const [c, spec] = pick;
+  const sits = s => s !== 'no' && s !== 'maybe';
+  if (!(was && was.status === status && was.charId === c.charId && was.spec === spec && was.name === m.name && was.char === c.name && was.raiders === !!ev.raiders)) {
+    // the same document as signUp's (app.js saveSignup)
+    const doc = {
+      eid, uid, name: m.name, charId: c.charId, char: c.name, cls: c.cls, spec, role: roleOf(c.cls, spec),
+      status, note: (was && was.note) || '', raiders: !!ev.raiders,
+      pick: was && was.pick && sits(was.status) && sits(status) && was.charId === c.charId && was.spec === spec ? was.pick : '',
+      at: was && was.at && (was.status === status || (SU_IN.includes(was.status) && SU_IN.includes(status))) ? was.at : Date.now(),
+    };
+    try { await bot.set(`${g}/signups/${eid}_${uid}`, doc); } catch (e) {
+      if (e.status === 403) return { content: 'BiSbound didn\'t take it: sign-ups may have just closed.' };
+      throw e;
+    }
+  }
+  const last = `${c.charId}|${spec}`;
+  if (link.last !== last) await bot.commit([{ path: `${g}/dlinks/${link.id}`, data: { last }, mask: ['last'], exists: true }]).catch(() => {}); // (not if it just went)
+  return signedUp(env, c0, uid, eid, ev, post, status, c, spec, options, false);
+}
+// What a Discord-only player can sign up as: each character the roster has (their main first) with each spec of its
+// class, as charMenu takes them: [{ charId, name, cls }, spec, spec] (the menu's value: cid|spec).
+function discordOptions(m) {
+  const gone = new Set(m.gone || []);
+  return Object.entries(m.chars || {}).filter(([cid, x]) => !gone.has(cid) && x && CLASSES.includes(x.c))
+    .sort(([, a], [, b]) => (b.n === m.name) - (a.n === m.name) || String(a.n).localeCompare(String(b.n)))
+    .flatMap(([cid, x]) => Object.keys(SPEC_ICONS).filter(k => k.startsWith(`${x.c}-`)).map(k => k.slice(x.c.length + 1))
+      .map(spec => [{ charId: cid, name: x.n, cls: x.c }, spec, spec]))
+    .slice(0, 25);
+}
+
+// Let a Discord-only player in, or change their characters: for POST /discord/vouch (the site's Manage tab) and the Let
+// in button in the officers' channel. officer: { uid, claims, name }. names: 1-5 (else the ones they asked with, or
+// their characters now); main: their main, if found. The member document is written as the officer (firestore.rules
+// check they are one), then the bot checks the roster for them right away. { found, missing, main } or { error }.
+async function vouch(env, c, officer, did, names, main, { pre = null, note = '' } = {}) {
+  const { bot, g } = c;
+  const uid = `discord-${did}`, now = Date.now();
+  const [m, link, donly, ohook] = pre || await bot.getAll([`${g}/members/${uid}`, `${g}/dlinks/${did}`, `${g}/bot/donly`, `${g}/bot/ohook`]);
+  if (!m || m.via !== 'discord' || !['pending', 'member'].includes(m.status) || !link || link.uid !== uid) return { error: 'gone' };
+  const old = m.chars || {};
+  const { ok, bad } = namesOf(names && names.length ? names : m.status === 'pending' ? m.ask || [] : Object.values(old).map(x => x && x.n));
+  const bearer = await getToken(env);
+  const got = await Promise.all(ok.map(p => findChar(env, bearer, p.slug)));
+  const missing = [...ok.filter((p, k) => !inGuildChar(env, got[k])).map(p => p.n), ...bad];
+  const hits = got.filter((f, k) => inGuildChar(env, f) && got.findIndex(x => x && x.id === f.id) === k); // each character once
+  if (!hits.length) return { error: 'roster', missing };
+  // a character signs up for one Discord-only player only
+  for (const o of await bot.query(g, 'members', [['via', '==', 'discord']])) {
+    const dup = o.id !== uid && Object.values(o.chars || {}).find(x => x && hits.some(f => sameName(f.n, x.n)));
+    if (dup) return { error: 'taken', name: dup.n };
+  }
+  const mp = charName(main);
+  const first = (mp && hits.find(f => sameName(f.n, mp.n))) || hits[0];
+  hits.sort((a, b) => (b === first) - (a === first));
+  // a character let in before keeps its id (so its sign-ups still match); a new one gets one
+  const chars = {}, ids = {}, taken = new Set(Object.keys(old));
+  for (const f of hits) {
+    const cid = Object.keys(old).find(k => old[k] && sameName(old[k].n, f.n)) || await cidOf(did, f.n, taken);
+    taken.add(cid);
+    chars[cid] = { n: f.n, c: f.c };
+    ids[cid] = f.id;
+  }
+  // at: when they were let in (a change of characters later keeps it; by is who changed them last)
+  const doc = { name: first.n, status: 'member', via: 'discord', joinedAt: m.joinedAt, chars, by: officer.uid, at: m.status === 'member' && m.at ? m.at : now, raid: false, until: 0, gone: [], chk: 0 };
+  try { await (await firestore(env, officer.uid, officer.claims || {})).set(`${g}/members/${uid}`, doc); } catch (e) {
+    if (e.status === 403) return { error: 'officer' };
+    throw e;
+  }
+  const r = await checkMembers(env, c, [{ ...doc, id: uid }], donly, now, { ids: { [did]: ids }, href: guildHref(env, first) });
+  if (r.error) console.log('discord-only check:', r.error);
+  const rr = raiderRank(env);
+  const found = hits.map(f => { const k = r.ranks && r.ranks.get(f.id); return { name: f.n, cls: f.c, raider: Number.isInteger(k) && k <= rr }; });
+  // (only if the link is still there: they may have deleted their data just now)
+  await bot.commit([{ path: `${g}/dlinks/${did}`, data: { name: first.n }, mask: ['name'], exists: true }]).catch(() => {});
+  // the officers' notice says so (not when an officer changes the characters of someone let in before)
+  const nn = ((donly || {}).notes || {})[did];
+  const msg = note || (nn && nn.m);
+  const hk = msg && hookFor((donly || {}).notes, msg, ohook);
+  if (m.status === 'pending' && msg && hk) {
+    const pr = await dapi(env, 'PATCH', hookUrl(hk, msg), {
+      content: `**${md(link.dname || m.name)}** (<@${did}>): let in by **${md(officer.name || 'an officer')}** as ${found.map(x => `**${x.name}** (${clsName(x.cls)})`).join(' · ')}.`,
+      components: [], allowed_mentions: { parse: [] },
+    }, false);
+    if (!pr.ok) console.log('discord officers\' notice:', pr.status);
+  }
+  return { found, missing, main: first.n };
+}
+// POST /discord/vouch's officer: the webmaster, or an officer or the guild leader by a sign-in at most 14 days old, and
+// their member document. { uid, claims, name }, or null.
+async function siteOfficer(env, c, who) {
+  const fresh = Date.now() - (Number(who.auth_time) || 0) * 1000 <= LINK_MS;
+  if (who.sub !== WEBMASTER && !(who.guild === guildName(env) && ['officer', 'owner'].includes(who.bis) && fresh)) return null;
+  const m = await c.bot.get(`${c.g}/members/${who.sub}`);
+  if (!m || !['officer', 'owner', 'webmaster'].includes(m.status)) return null;
+  return { uid: who.sub, claims: claimsOf(who), name: m.name };
+}
+// POST /discord/vouch { did, names?, main? }, or { did, act, name? } after an officer declined, removed or blocked them
+async function vouchFromSite(env, who, body) {
+  const did = String(body.did || ''), names = body.names;
+  if (body.act !== undefined) {
+    if (!/^\d{5,25}$/.test(did) || !['declined', 'removed', 'blocked'].includes(body.act) || (body.name !== undefined && typeof body.name !== 'string')) return [400, { error: 'bad-request' }];
+    const c = await botCtx(env);
+    const officer = await siteOfficer(env, c, who);
+    if (!officer) return [403, { error: 'officer' }];
+    return goneFromSite(env, c, officer, did, body.act, String(body.name || ''));
+  }
+  if (!/^\d{5,25}$/.test(did) || (body.main !== undefined && typeof body.main !== 'string')
+    || (names !== undefined && (!Array.isArray(names) || !names.length || names.length > 5 || !names.every(n => typeof n === 'string' && n.length <= 60)))) {
+    return [400, { error: 'bad-request' }];
+  }
+  const c = await botCtx(env);
+  const officer = await siteOfficer(env, c, who);
+  if (!officer) return [403, { error: 'officer' }];
+  const r = await vouch(env, c, officer, did, names, body.main);
+  if (r.error === 'gone') return [404, { error: 'gone' }];
+  if (r.error === 'roster') return [404, { error: 'roster', missing: r.missing }];
+  if (r.error === 'taken') return [409, { error: 'taken', name: r.name }];
+  if (r.error === 'officer') return [403, { error: 'officer' }];
+  return [200, { ok: true, found: r.found, missing: r.missing, main: r.main }];
+}
+// An officer declined, removed or blocked a Discord-only player on the site: the officers' notice says so (the daily
+// check deletes it later, a blocked player's when they delete their data), and a declined or removed player's Blizzard
+// ids go now. 409 state when the member document doesn't match (still there; not blocked).
+async function goneFromSite(env, c, officer, did, act, name) {
+  const { bot, g } = c;
+  const [m, donly, ohook] = await bot.getAll([`${g}/members/discord-${did}`, `${g}/bot/donly`, `${g}/bot/ohook`]);
+  if (act === 'blocked' ? !(m && m.via === 'discord' && m.status === 'blocked') : !!m) return [409, { error: 'state' }];
+  if (act !== 'blocked' && donly && donly.rid && donly.rid[did]) await bot.set(`${g}/bot/donly`, {}, { mask: [ridPath(did)] });
+  const n = ((donly || {}).notes || {})[did];
+  const hk = n && n.m && hookFor(donly.notes, n.m, ohook);
+  if (hk) {
+    const who = `**${md(clip(String((m && m.name) || name || 'Someone'), 40))}** (<@${did}>)`;
+    const r = await dapi(env, 'PATCH', hookUrl(hk, n.m), { content: `${who}: ${act} by **${md(officer.name || 'an officer')}** on BiSbound.`, components: [], allowed_mentions: { parse: [] } }, false);
+    if (!r.ok) console.log('discord officers\' notice:', r.status);
+  }
+  return [200, { ok: true }];
+}
+// Let in (va) / Decline (vx) on the officers' notice. Only for an officer who linked their Discord account to BiSbound
+// and signed in there within 14 days. The answer only they see; when it acted, the notice says so for everyone.
+async function officerAct(env, i, user, did, approve) {
+  const c = await botCtx(env, [`dlinks/${user.id}`, `members/discord-${did}`, `dlinks/${did}`, 'bot/donly', 'bot/ohook']);
+  const { bot, g, cfg, more: [ol, m, link, donly, ohook] } = c;
+  const no = { content: 'Only an officer who linked their Discord account to BiSbound (and signed in there within 14 days) can do this.' };
+  if (!cfg.server || i.guild_id !== cfg.server || !ol || !String(ol.uid).startsWith('bnet-') || !(Date.now() - (ol.seen || 0) <= LINK_MS)
+    || !(ol.uid === WEBMASTER || ['officer', 'owner'].includes((ol.claims || {}).bis))) return no;
+  const om = await bot.get(`${g}/members/${ol.uid}`);
+  if (!om || !['officer', 'owner', 'webmaster'].includes(om.status)) return no;
+  const officer = { uid: ol.uid, claims: ol.claims || {}, name: om.name };
+  const msg = i.message && i.message.id;
+  const who = `**${md((link && link.dname) || (m && m.name) || 'Someone')}** (<@${did}>)`;
+  const hk = msg && hookFor((donly || {}).notes, msg, ohook);
+  const notice = async text => {
+    if (!hk || !msg) return;
+    const r = await dapi(env, 'PATCH', hookUrl(hk, msg), { content: `${who}: ${text}`, components: [], allowed_mentions: { parse: [] } }, false);
+    if (!r.ok) console.log('discord officers\' notice:', r.status);
+  };
+  const gone = 'This request is gone (declined, or they withdrew it).';
+  const notOfficer = { content: 'BiSbound didn\'t take you as an officer: sign in on BiSbound again, then click again.' };
+  if (!m || m.via !== 'discord') { await notice(gone.charAt(0).toLowerCase() + gone.slice(1)); return { content: gone }; }
+  if (m.status === 'member') { await notice('already let in.'); return { content: approve ? 'Already let in.' : 'They\'re in already: remove them on BiSbound (Guild → Manage).' }; }
+  if (m.status === 'blocked') { await notice('blocked by an officer on BiSbound.'); return { content: 'An officer blocked them on BiSbound.' }; }
+  if (approve) {
+    // still asking, but their Discord link was removed: sending the form again brings it back
+    if (!link || link.uid !== `discord-${did}`) return { content: 'Their Discord link to BiSbound is gone: ask them to click "Sign up without BiSbound" and send the form again.' };
+    const r = await vouch(env, c, officer, did, null, null, { pre: [m, link, donly, ohook], note: msg });
+    if (r.error === 'gone') { await notice(gone.charAt(0).toLowerCase() + gone.slice(1)); return { content: gone }; }
+    if (r.error === 'roster') return { content: `None of their characters is in ${guildName(env)} on Battle.net right now (${r.missing.join(', ')}). Let them in with other characters on BiSbound (Guild → Manage).` };
+    if (r.error === 'taken') return { content: `${r.name} already signs up through Discord for someone else. Let them in with other characters on BiSbound (Guild → Manage).` };
+    if (r.error) return notOfficer;
+    return { content: `Let in as ${r.found.map(x => `**${x.name}** (${clsName(x.cls)}${x.raider ? ', Raider rank on the roster' : ''})`).join(' · ')}.`
+      + (r.missing.length ? ` Not in ${guildName(env)} on Battle.net, so left out: ${r.missing.join(', ')}.` : '') };
+  }
+  // Decline: their request goes (as the officer), and their link and ids (as the bot)
+  try { await (await firestore(env, officer.uid, officer.claims)).del(`${g}/members/discord-${did}`); } catch (e) {
+    if (e.status === 403) return notOfficer;
+    throw e;
+  }
+  if (link && link.uid === `discord-${did}`) await bot.del(`${g}/dlinks/${did}`);
+  if (donly && donly.rid && donly.rid[did]) await bot.set(`${g}/bot/donly`, {}, { mask: [ridPath(did)] });
+  await notice(`declined by **${md(officer.name || 'an officer')}**.`);
+  return { content: 'Declined: their request is deleted.' };
+}
+
+// The roster check: which of their characters the guild roster on Battle.net has (by the Blizzard ids in bot/donly).
+// raid: one of them has Raider rank or higher; until: signing up works until then (14 days on), 0 when none is on it;
+// gone: the ones it doesn't have; chk: when. One commit, with only those four fields, for whoever changed (or wasn't
+// checked for 20 hours). bot/donly: f (last found) of each id; an id not found for 28 days is deleted, and with all (the
+// daily check, which has every Discord-only member document) so is the entry of anyone who isn't there any more.
+// ids ({ did: { cid: Blizzard id } }) and href (the guild's link) are what was just found. When the roster can't be
+// read nothing else changes, and error says so. { checked, off, used (requests, at most), ranks, members, error }.
+async function checkMembers(env, c, members, donly, now, opts = {}) {
+  const t = { n: 0 }; // the requests it used, at most (the round's budget), also when it throws
+  try { return await checkRun(env, c, members, donly, now, opts, t); } catch (e) {
+    if (e && typeof e === 'object') e.used = t.n + 1;
+    throw e;
+  }
+}
+async function checkRun(env, c, members, donly, now, { all = false, ids = {}, href = null, roster: look = true, ohook = null }, t) {
+  const { bot, g } = c;
+  const was = (donly && donly.rid) || {};
+  const rid = JSON.parse(JSON.stringify(was));
+  for (const [did, x] of Object.entries(ids)) rid[did] = Object.fromEntries(Object.entries(x).map(([cid, id]) => [cid, { id, f: now }]));
+  const ghref0 = (donly && donly.ghref) || null, gat0 = (donly && donly.gat) || 0;
+  let ghref = href || ghref0, gat = href ? now : gat0;
+  const list = members.filter(m => m && m.via === 'discord' && m.status === 'member' && isDiscordUid(m.id));
+  let roster = null, error = null, turn = null;
+  if (list.length && look) {
+    let bearer = null;
+    try {
+      t.n++;
+      bearer = await getToken(env);
+      const read = h => { if (!rosterFresh(h)) t.n += 3; return rosterByHref(env, bearer, h); };
+      if (ghref && now - gat <= GHREF_MS) roster = await read(ghref);
+      // not read (or not confirmed for 25 days): the guild again, from the main of a player the roster had last time
+      for (const m of [...list].sort((a, b) => (b.until || 0) - (a.until || 0)).slice(0, roster ? 0 : 2)) {
+        t.n++;
+        const f = await findChar(env, bearer, m.name);
+        const h = inGuildChar(env, f) && guildHref(env, f);
+        if (!h) continue;
+        ghref = h; gat = now;
+        roster = await read(h);
+        break;
+      }
+      if (!roster) error = 'the guild roster on Battle.net can\'t be read';
+    } catch (e) { error = noIds((e && e.message) || e); roster = null; }
+    // a character whose Blizzard id was deleted (28 days without finding it on the roster, or with the check off) is
+    // looked up by name again, and counts once the roster has it. Signing up: all of that player's (5 at most). The daily
+    // check: 6 names at most, one per player, from two groups in turn: the players it finds none of (up to 4 names, so
+    // those who left the guild without being removed can't hold up the rest) and those missing only some characters.
+    // Within a group each run takes the next players (all come up within a few days), and each time a player comes up
+    // it takes their next character (their main first). bot/donly's turn counts the runs.
+    if (roster) {
+      const on = new Set(roster.map(x => x.id)), runs = Number((donly && donly.turn) || 0);
+      const missing = m => Object.entries(m.chars || {}).filter(([cid, x]) => x && x.n && !(rid[m.id.slice(8)] || {})[cid])
+        .sort(([, a], [, b]) => (b.n === m.name) - (a.n === m.name) || String(a.n).localeCompare(String(b.n)));
+      // k of the group, the next in turn: the a-th visit overall is player a % L on their round a / L (their character)
+      const next = (grp, k) => Array.from({ length: Math.min(k, grp.length) }, (_, j) => {
+        const a = runs * k + j, [m, x] = grp[a % grp.length], [cid, c] = x[Math.floor(a / grp.length) % x.length];
+        return [m.id.slice(8), cid, c.n];
+      });
+      let want;
+      if (!all) want = list.flatMap(m => missing(m).slice(0, 5).map(([cid, x]) => [m.id.slice(8), cid, x.n]));
+      else {
+        const ps = list.map(m => [m, missing(m)]).filter(([, x]) => x.length);
+        const none = ([m]) => !Object.values(rid[m.id.slice(8)] || {}).some(x => x && on.has(x.id));
+        const A = ps.filter(none), B = ps.filter(p => !none(p));
+        const ka = Math.min(A.length, B.length ? 4 : 6), kb = Math.min(B.length, 6 - ka);
+        want = [...next(A, ka), ...next(B, kb)];
+      }
+      if (all && want.length) turn = runs + 1;
+      for (const [did, cid, n] of want) {
+        t.n++;
+        let f;
+        try { f = await findChar(env, bearer, n); } catch { break; } // Battle.net doesn't answer: next time
+        if (inGuildChar(env, f) && on.has(f.id)) rid[did] = { ...(rid[did] || {}), [cid]: { id: f.id, f: now } };
+      }
+    }
+  }
+  const ranks = roster ? new Map(roster.map(x => [x.id, x.rank])) : null;
+  const rr = raiderRank(env), writes = [], out = [];
+  let off = 0;
+  const MASK = ['raid', 'until', 'gone', 'chk'];
+  // what an earlier check found (from Battle.net) goes when the player is blocked, and once it's 25 days old when there's
+  // no check (signing up without BiSbound is off, or Battle.net doesn't answer): Blizzard's 30 days
+  for (const m of members.filter(m => m && m.via === 'discord' && m.status === 'blocked' && isDiscordUid(m.id))) {
+    if (m.raid || (m.gone || []).length || m.until) writes.push({ path: `${g}/members/${m.id}`, data: { raid: false, until: 0, gone: [], chk: 0 }, mask: MASK, exists: true });
+  }
+  for (const m of list) {
+    if (!ranks) {
+      if (!(now - (m.chk || 0) < GHREF_MS) && (m.raid || (m.gone || []).length || m.until)) {
+        writes.push({ path: `${g}/members/${m.id}`, data: { raid: false, until: 0, gone: [], chk: 0 }, mask: MASK, exists: true });
+        out.push({ ...m, raid: false, until: 0, gone: [], chk: 0 });
+      } else out.push(m);
+      continue;
+    }
+    const did = m.id.slice(8), mine = rid[did] || {}, cids = Object.keys(m.chars || {}).sort();
+    const found = cids.filter(cid => mine[cid] && ranks.has(mine[cid].id));
+    const raid = found.some(cid => { const r = ranks.get(mine[cid].id); return Number.isInteger(r) && r <= rr; });
+    const until = found.length ? now + DONLY_MS : 0;
+    const gone = cids.filter(cid => !found.includes(cid));
+    if (!found.length) off++;
+    rid[did] = Object.fromEntries(cids.filter(cid => mine[cid]).map(cid => [cid, { id: mine[cid].id, f: found.includes(cid) ? now : mine[cid].f }]));
+    // (one player's check, when they sign up or are let in: always, so it runs at most once an hour for them)
+    if (!all || m.raid !== raid || canon([...(m.gone || [])].sort()) !== canon(gone) || (m.until > now) !== (until > 0) || !(now - (m.chk || 0) < 20 * 36e5)) {
+      writes.push({ path: `${g}/members/${m.id}`, data: { raid, until, gone, chk: now }, mask: MASK, exists: true });
+    }
+    out.push({ ...m, raid, until, gone, chk: now });
+  }
+  // Blizzard's 30 days: ids not found for 28 days go, and (daily) the entries of players who aren't there any more; the
+  // guild's link too when nothing confirmed it for 28 days
+  const here = new Set(members.filter(m => m && isDiscordUid(m.id)).map(m => m.id.slice(8)));
+  for (const did of Object.keys(rid)) {
+    const e = rid[did] && typeof rid[did] === 'object' ? rid[did] : {};
+    for (const [cid, x] of Object.entries(e)) if (!(x && now - (Number(x.f) || 0) <= RID_MS)) delete e[cid];
+    if ((all && !here.has(did)) || !Object.keys(e).length) delete rid[did];
+  }
+  if (ghref && !(now - gat <= RID_MS)) { ghref = null; gat = 0; }
+  // bot/donly: only the entries that changed (so one player's request never overwrites another's)
+  const changed = [...new Set([...Object.keys(was), ...Object.keys(rid)])].filter(d => canon(was[d]) !== canon(rid[d]));
+  const keep = changed.filter(d => rid[d]);
+  const data = keep.length ? { rid: Object.fromEntries(keep.map(d => [d, rid[d]])) } : {};
+  const paths = changed.map(ridPath);
+  if (ghref !== ghref0 || gat !== gat0) { if (ghref) Object.assign(data, { ghref, gat }); paths.push('ghref', 'gat'); } // (none: both deleted)
+  if (turn !== null) { data.turn = turn; paths.push('turn'); }
+  // (daily) the officers' notices of players who aren't there any more (declined, removed), and those Discord didn't let
+  // it delete before; with signing up without BiSbound off, every notice (and the webhooks once none needs them). 5 a day.
+  if (all) {
+    const notes = (donly && donly.notes) || {};
+    // (new ones first, then those tried the fewest times)
+    const keys = Object.keys(notes).filter(k => !look || !here.has(k))
+      .sort((a, b) => (Number((notes[a] || {}).n) || 0) - (Number((notes[b] || {}).n) || 0)).slice(0, 5);
+    if (keys.length) {
+      const d = await dropNotes(env, notes, keys, look ? ohook : null);
+      t.n += d.used;
+      if (d.data.notes) data.notes = d.data.notes;
+      paths.push(...d.paths);
+    }
+  }
+  // first (so a refused member write never keeps Blizzard ids past their 28 days), then the member documents
+  if (paths.length) { t.n++; await bot.set(`${g}/bot/donly`, data, { mask: paths }); }
+  if (writes.length) await commitParts(bot, writes, t);
+  return { checked: ranks ? list.length : 0, off, used: t.n, ranks, members: out, error };
+}
+// The daily roster check (04:45 UTC): every Discord-only player. With signing up without BiSbound off (look false) it
+// asks Battle.net nothing, and only deletes what Blizzard's 30 days ask.
+async function dailyCheck(env, c, donly, ohook, now, look = true) {
+  let members;
+  try { members = await c.bot.query(c.g, 'members', [['via', '==', 'discord']]); } catch (e) { if (e && typeof e === 'object') e.used = 1; throw e; }
+  try {
+    const r = await checkMembers(env, c, members, donly, now, { all: true, roster: look, ohook });
+    return { ...r, used: r.used + 1 };
+  } catch (e) { if (e && typeof e === 'object') e.used = (e.used || CHECK_MAX) + 1; throw e; }
+}
+
+// "Delete my data" (/bisbound) for a Discord-only player: their sign-ups, their member document (an officer's block
+// stays) and link in one commit, then the Blizzard ids of their characters. Their events' posts are redrawn by the next
+// round (dirty).
+async function forget(env, user) {
+  const did = String(user.id || '');
+  const c = await botCtx(env, [`dlinks/${did}`, `members/discord-${did}`, 'bot/donly', 'bot/ohook']);
+  const { bot, g, more: [link, dm, donly, ohook] } = c;
+  if (link && !isDiscordUid(link.uid)) return { content: 'Your Discord account is linked to your BiSbound account: unlink it or delete your data under Settings on BiSbound.' };
+  const m = dm && dm.via === 'discord' ? dm : null;
+  if (!link && !m) return { content: 'BiSbound has nothing from this Discord account.' };
+  const uid = `discord-${did}`, now = Date.now();
+  const [sus, posts] = await Promise.all([bot.query(g, 'signups', [['uid', '==', uid]]), bot.query(g, 'dposts', [['start', '>=', now - DAY]])]);
+  const mine = new Set(sus.map(s => s.eid));
+  const writes = [
+    ...sus.map(s => ({ del: `${g}/signups/${s.id}` })),
+    // last: if a part fails, the link is still there to try again
+    ...posts.filter(p => mine.has(p.id) && p.msg && !p.gone).map(p => ({ path: `${g}/dposts/${p.id}`, data: { dirty: true }, mask: ['dirty'], exists: true })),
+    ...(m && m.status !== 'blocked' ? [{ del: `${g}/members/${uid}` }] : []),
+    ...(link ? [{ del: `${g}/dlinks/${did}` }] : []),
+  ];
+  await commitParts(bot, writes);
+  await forgetBotData(env, c, did, donly, ohook);
+  return { content: m && m.status === 'blocked'
+    ? `Done: BiSbound deleted your sign-ups and Discord link. An officer's block stays, with ${m.chars && Object.keys(m.chars).length ? 'the name and characters you were let in with' : 'your Discord name and the characters you asked with'}, until an officer lifts it.`
+    : 'Done: BiSbound deleted your sign-ups, characters and Discord link.' };
+}
+// The rest of a Discord-only player's data, which only the bot keeps: the Blizzard ids of their characters, and the
+// officers' notice of their request.
+async function forgetBotData(env, c, did, donly, ohook) {
+  const notes = (donly && donly.notes) || {};
+  const d = await dropNotes(env, notes, notesOf(notes, did), ohook);
+  const mask = [...(donly && donly.rid && donly.rid[did] ? [ridPath(did)] : []), ...d.paths];
+  if (mask.length) await c.bot.set(`${c.g}/bot/donly`, d.data, { mask });
 }
 
 // ── The posts ──
@@ -1327,7 +2138,7 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
     if (mine) {
       const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...cancelledPost(post), allowed_mentions: { parse: [] } }, false);
       if (!r.ok && r.status !== 404) throw new Error(`edit ${r.status} ${(await r.text()).slice(0, 200)}`);
-      await bot.set(`${g}/${path}`, { gone: true, upd: now }, { merge: true });
+      await bot.set(`${g}/${path}`, { gone: true, upd: now, dirty: false }, { merge: true });
     }
     return null;
   }
@@ -1340,16 +2151,19 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   const hash = await digest(JSON.stringify(msg));
   const open = msg.components.length > 1;
   if (mine) {
-    if (post.hash === hash) return { ev, sus };
+    if (post.hash === hash) { // unchanged (one marked dirty is done too)
+      if (post.dirty) await bot.set(`${g}/${path}`, { dirty: false }, { merge: true });
+      return { ev, sus };
+    }
     const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...msg, allowed_mentions: { parse: [] } }, false);
     if (r.status === 404) { // the post (or the webhook) was deleted in Discord
       const why = await r.json().catch(() => ({}));
       if (why.code === 10015) await bot.del(`${g}/bot/${raiderPost ? 'rhook' : 'hook'}`); // the webhook: nothing posts there until /bisbound-setup again
-      else await bot.set(`${g}/${path}`, { gone: true, upd: now }, { merge: true });
+      else await bot.set(`${g}/${path}`, { gone: true, upd: now, dirty: false }, { merge: true });
       return { ev, sus };
     }
     if (!r.ok) throw new Error(`edit ${r.status} ${(await r.text()).slice(0, 200)}`);
-    await bot.set(`${g}/${path}`, { hash, open, start: ev.start, upd: now }, { merge: true });
+    await bot.set(`${g}/${path}`, { hash, open, start: ev.start, upd: now, dirty: false }, { merge: true });
     return { ev, sus };
   }
   // a new post: claim it first, so two runs at once don't both post it
@@ -1365,7 +2179,7 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
     throw new Error(`post ${r.status} ${text}`);
   }
   const m = await r.json();
-  await bot.set(`${g}/${path}`, { msg: m.id, hook: hook.id, start: ev.start, at: now, upd: now, hash, open, role, gone: false, r1: 0, r2: 0, rm: [] });
+  await bot.set(`${g}/${path}`, { msg: m.id, hook: hook.id, start: ev.start, at: now, upd: now, hash, open, role, gone: false, r1: 0, r2: 0, rm: [], dirty: false });
   return { ev, sus, posted: true };
 }
 
@@ -1389,7 +2203,8 @@ async function syncAll(env, c, quiet = false) {
     const moved = !!live && (!hook || live.id !== hook.id); // its post is in the other channel
     const mine = !!hook && !moved && post && post.msg && post.hook === hook.id && !post.gone;
     const open = !!ev.signup && now < closesAt(ev);
-    const due = moved || (!!hook && (mine ? post.open !== open : !(post && post.gone && post.hook === hook.id) && now < evEnd(ev) && ev.start - now <= POST_AHEAD));
+    // due: in the wrong channel, sign-ups opened or closed, marked dirty (sign-ups deleted in bulk), or not posted yet
+    const due = moved || (!!hook && (mine ? post.open !== open || !!post.dirty : !(post && post.gone && post.hook === hook.id) && now < evEnd(ev) && ev.start - now <= POST_AHEAD));
     if (due) {
       const cost = COST.sync + (moved ? 2 + (Array.isArray(post.rm) ? post.rm.length : 0) : 0);
       if (c.left < cost) { out.more = true; continue; }
@@ -1405,7 +2220,8 @@ async function syncAll(env, c, quiet = false) {
   return out;
 }
 
-// Reminders, each once: before sign-ups close (the linked players who haven't answered) and at the start (the line-up).
+// Reminders, each once: before sign-ups close (the linked players, and the Discord-only players who can sign up, who
+// haven't answered) and at the start (the line-up).
 // When the event is over, they're deleted again.
 async function remind(env, c, ev, post, now) {
   const { bot, g, cfg } = c;
@@ -1435,11 +2251,17 @@ async function remind(env, c, ev, post, now) {
   let text, users;
   if (r1) {
     const [members, away] = await Promise.all([bot.query(g, 'members'), bot.query(g, 'away')]);
-    const ok = new Set(members.filter(m => APPROVED.includes(m.status)).map(m => m.id));
+    const byId = new Map(members.map(m => [m.id, m]));
+    // in the guild here; a Discord-only player only while let in, the bot takes their sign-ups and the roster has them
+    const ok = l => {
+      const m = byId.get(l.uid);
+      if (!m || !APPROVED.includes(m.status)) return false;
+      return !isDiscordUid(l.uid) || (!!cfg.donly && m.via === 'discord' && m.status === 'member' && m.until > now);
+    };
     const answered = new Set(sus.map(x => x.uid));
     const day = dayOf(ev.start);
     const off = new Set(away.filter(a => (a.list || []).some(r => r && r.from <= day && day <= r.to)).map(a => a.id));
-    users = links.filter(l => ok.has(l.uid) && !answered.has(l.uid) && !off.has(l.uid) && (!ev.raiders || raiderLink(l))).map(l => l.id).slice(0, 80);
+    users = links.filter(l => ok(l) && !answered.has(l.uid) && !off.has(l.uid) && (!ev.raiders || raiderLink(l, byId.get(l.uid)))).map(l => l.id).slice(0, 80);
     if (!users.length) return 0;
     text = `**${ev.title}** <t:${sec(ev.start)}:f>: sign-ups close <t:${sec(close)}:R>. Not answered yet: ${users.map(u => `<@${u}>`).join(' ')}\n${jump}`;
   } else {
@@ -1462,23 +2284,56 @@ async function remind(env, c, ev, post, now) {
 async function linkFromSite(env, who, body) {
   const c = await botCtx(env);
   const uid = who.sub;
-  const claims = {};
-  if (typeof who.guild === 'string') claims.guild = who.guild;
-  if (typeof who.bis === 'string') claims.bis = who.bis;
-  if (typeof who.raid === 'boolean') claims.raid = who.raid;
+  const claims = claimsOf(who);
   const seen = (Number(who.auth_time) || 0) * 1000;
   const mine = await c.bot.query(c.g, 'dlinks', [['uid', '==', uid]]);
   if (body.code) {
     const x = await readLinkCode(env, body.code);
     if (!x) return [400, { error: 'code' }]; // old or not ours
-    const m = await c.bot.get(`${c.g}/members/${uid}`);
+    const [m, was, dm, donly, ohook] = await c.bot.getAll([`${c.g}/members/${uid}`, `${c.g}/dlinks/${x.d}`, `${c.g}/members/discord-${x.d}`, `${c.g}/bot/donly`, `${c.g}/bot/ohook`]);
     if (!m || !APPROVED.includes(m.status)) return [403, { error: 'member' }];
+    // it signed up from Discord without BiSbound until now: that moves to the account, which signs up as the player (so
+    // only with a sign-in the rules still take: at most 14 days old)
+    const move = (was && was.uid === `discord-${x.d}`) || (dm && dm.via === 'discord');
+    if (move && Date.now() - seen > LINK_MS) return [403, { error: 'stale' }];
+    const mv = move ? await moveDiscordOnly(env, c, x.d, uid, claims, m, dm && dm.via === 'discord' ? dm : null, donly, ohook, was) : null;
     for (const l of mine) if (l.id !== x.d) await c.bot.del(`${c.g}/dlinks/${l.id}`); // one Discord account each
     await c.bot.set(`${c.g}/dlinks/${x.d}`, { uid, name: m.name, dname: x.n, claims, seen, at: Date.now() });
-    return [200, { ok: true, dname: x.n }];
+    return [200, { ok: true, dname: x.n, ...(mv ? { moved: mv.moved, lost: mv.lost } : {}) }];
   }
   for (const l of mine) if (seen > (l.seen || 0)) await c.bot.set(`${c.g}/dlinks/${l.id}`, { seen, claims }, { merge: true });
   return [200, { links: mine.map(l => ({ dname: l.dname || '' })) }];
+}
+// A Discord-only player links a BiSbound account: their sign-ups for events still open that they haven't answered on
+// the site are made again as the player (so the rules check them as on the site; one the account may not make, say a
+// Raiders-only event, is left out), at most 16; then every Discord-only sign-up, the entry (an officer's block stays),
+// the officers' notice and the Blizzard ids go. The events' posts are redrawn by the next round (dirty). Returns
+// { moved: the events moved, lost: how many open ones didn't move (over 16, or the rules refused) }.
+async function moveDiscordOnly(env, c, did, uid, claims, m, dm, donly, ohook, link) {
+  const { bot, g } = c;
+  const old = `discord-${did}`, now = Date.now();
+  const [sus, evs] = await Promise.all([bot.query(g, 'signups', [['uid', '==', old]]), bot.query(g, 'events', [['start', '>=', now - DAY]])]);
+  const open = new Map(evs.filter(e => e.signup && now < closesAt(e)).map(e => [e.id, e]));
+  const soon = evs.filter(e => sus.some(s => s.eid === e.id));
+  const got = await bot.getAll(soon.flatMap(e => [`${g}/signups/${e.id}_${uid}`, `${g}/dposts/${e.id}`]));
+  const mineAt = new Map(soon.map((e, n) => [e.id, { own: got[2 * n], post: got[2 * n + 1] }]));
+  const want = sus.filter(s => open.has(s.eid) && !mineAt.get(s.eid).own), todo = want.slice(0, 16);
+  const moved = [];
+  if (todo.length) {
+    const me = await firestore(env, uid, claims);
+    for (const s of todo) {
+      const doc = { eid: s.eid, uid, name: m.name, charId: s.charId, char: s.char, cls: s.cls, spec: s.spec, role: s.role, status: s.status, note: s.note || '', raiders: !!open.get(s.eid).raiders, pick: '', at: now };
+      try { if (await me.create(g, 'signups', `${s.eid}_${uid}`, doc)) moved.push(s.eid); } catch (e) { if (e.status !== 403) throw e; }
+    }
+  }
+  const writes = [
+    ...sus.map(s => ({ del: `${g}/signups/${s.id}` })),
+    ...soon.map(e => mineAt.get(e.id).post).filter(p => p && p.msg && !p.gone).map(p => ({ path: `${g}/dposts/${p.id}`, data: { dirty: true }, mask: ['dirty'], exists: true })),
+    ...(dm && dm.status !== 'blocked' ? [{ del: `${g}/members/${old}` }] : []),
+  ];
+  await commitParts(bot, writes);
+  await forgetBotData(env, c, did, donly, ohook);
+  return { moved, lost: want.length - moved.length }; // lost: open ones that didn't move (over 16, or the rules refused)
 }
 // POST /discord/sync { eids }: the site changed these events or their sign-ups. One run per event at a time; changes
 // that come in meanwhile make it run once more after.
@@ -1514,8 +2369,9 @@ async function register(env) {
         { type: 8, name: 'ping', description: 'A role to mention when a new event is posted (default: none)' },
         { type: 4, name: 'reminder', description: 'Hours before sign-ups close: mention who hasn\'t answered (0: off; default 24)', min_value: 0, max_value: 72 },
         { type: 4, name: 'start', description: 'Minutes before the start: mention the line-up (0: off; default 30)', min_value: 0, max_value: 180 },
-        { type: 5, name: 'off', description: 'Stop posting events (with raiders: stop posting Raiders-only events)' },
+        { type: 5, name: 'off', description: 'Stop posting events (with raiders: Raiders-only events; with officers: signing up without BiSbound)' },
         { type: 5, name: 'raiders', description: 'Make this the channel for Raiders-only events (only Raiders and officers should see it)' },
+        { type: 5, name: 'officers', description: 'Make this the officers\' channel: requests to sign up without BiSbound come here (turns that on)' },
       ],
     },
   ];
@@ -1551,5 +2407,6 @@ async function register(env) {
   const note = left ? ` ${left} still to add${stop ? ` (${stop})` : ''}: open this page again in a minute.` : stop ? ` (${stop})` : '';
   const invite = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(app)}&scope=bot+applications.commands&permissions=536871936`;
   return out(200, `<h1>BiSbound on Discord</h1><p>Commands registered: <b>/${CMD_ME}</b> and <b>/${CMD_SETUP}</b>. Class and spec icons: ${Object.keys(emoji).length} of ${want.length}.${note}</p>
-<p>Next: <a href="${invite}">add the bot to your Discord server</a> (it asks for View Channels and Manage Webhooks). Then type <b>/${CMD_SETUP}</b> in the channel for events.</p>`);
+<p>Next: <a href="${invite}">add the bot to your Discord server</a> (it asks for View Channels and Manage Webhooks). Then type <b>/${CMD_SETUP}</b> in the channel for events.</p>
+<p>For players without a BiSbound account: type <b>/${CMD_SETUP} officers:True</b> in a private officers' channel. Their requests to sign up from Discord come there, with Let in / Decline buttons.</p>`);
 }

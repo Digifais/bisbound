@@ -84,9 +84,14 @@ service cloud.firestore {
     // above (across all users) and delete what is past its expireAt; nothing else in these rules lets it in.
     function isCleanup() { return signedIn() && request.auth.uid == 'svc-bnet-cleanup' && request.auth.token.cleanup == true; }
     // The Discord bot (the same worker) signs in as this account. It reads the guild's events, sign-ups, members and
-    // absences, and keeps its own documents (bot, dposts, dlinks below). A sign-up from Discord isn't the bot's: the worker
-    // saves it as the player themself, so the sign-up rules below check it like one from the site.
+    // absences, and keeps its own documents (bot, dposts, dlinks below). A sign-up from Discord by a player with a BiSbound
+    // account isn't the bot's: the worker saves it as the player themself, so the sign-up rules below check it like one
+    // from the site. A Discord-only player (no BiSbound account) has no sign-in at all: their member document is
+    // members/discord-<Discord account id>, and the bot writes their sign-ups, within the narrow rules marked "Discord-only".
     function isBot() { return signedIn() && request.auth.uid == 'svc-discord' && request.auth.token.get('discord', false) == true; }
+    // A Discord-only player's id: "discord-" and their Discord account's id. Nobody signs in as one (the worker never
+    // makes a sign-in for it), so it is only a document's name.
+    function discordId(id) { return id is string && id.matches('discord-[0-9]{5,25}'); }
     match /{path=**}/bnet/{charId} {
       allow list: if isCleanup();
       allow delete: if isCleanup() && resource.data.expireAt < request.time;
@@ -94,8 +99,9 @@ service cloud.firestore {
 
     // Guilds. A member's status: pending (asked to join with the invite link), member, officer, owner (guild leader),
     // webmaster (the site's maintainer: the guild leader's powers, not shown as guild leader) or blocked (an officer took
-    // their access away). via: game (in the guild in the game: joins by itself, with the status its in-game rank gives)
-    // or invite (a guest, approved by an officer). A document without via counts as game.
+    // their access away). via: game (in the guild in the game: joins by itself, with the status its in-game rank gives),
+    // invite (a guest, approved by an officer) or discord (a Discord-only player: asked in Discord, an officer let them
+    // in with the characters they play). A document without via counts as game.
     match /guilds/{gid} {
       function guildDoc() { return /databases/$(database)/documents/guilds/$(gid); }
       function memberDoc(uid) { return /databases/$(database)/documents/guilds/$(gid)/members/$(uid); }
@@ -123,13 +129,27 @@ service cloud.firestore {
       }
 
       match /members/{mid} {
+        // A Discord-only player's document (discord-<id>, via discord) has more fields: ask (the characters they asked
+        // to sign up with, while they wait), chars ({ id: { n: name, c: class } }, the characters an officer let them in
+        // with; id is the worker's own, not Battle.net's), by and at (which officer, when), and what the worker's check
+        // of the guild roster on Battle.net found: raid (Raider rank or higher), until (signing up works until then: at
+        // most 15 days ahead), gone (their characters not on the roster) and chk (when it looked).
         function memberFields(d) {
-          return validName(d.name, 40) && d.keys().hasOnly(['name', 'status', 'code', 'joinedAt', 'via'])
-            && d.status in ['pending', 'member', 'officer', 'owner', 'webmaster', 'blocked'] && d.get('via', 'game') in ['game', 'invite'];
+          return validName(d.name, 40)
+            && d.status in ['pending', 'member', 'officer', 'owner', 'webmaster', 'blocked'] && viaOf(d) in ['game', 'invite', 'discord']
+            && (viaOf(d) == 'discord') == discordId(mid)
+            && (discordId(mid) ? d.keys().hasOnly(['name', 'status', 'joinedAt', 'via', 'ask', 'chars', 'by', 'at', 'raid', 'until', 'gone', 'chk'])
+                && d.status in ['pending', 'member', 'blocked']
+                && d.get('ask', []) is list && d.get('ask', []).size() <= 5
+                && d.get('chars', {}) is map && d.get('chars', {}).size() <= 5
+                && d.get('gone', []) is list && d.get('gone', []).size() <= 5
+                && d.get('raid', false) is bool
+                && d.get('until', 0) is int && d.get('until', 0) <= request.time.toMillis() + 15 * 86400000
+              : d.keys().hasOnly(['name', 'status', 'code', 'joinedAt', 'via']));
         }
         function viaOf(d) { return d.get('via', 'game'); }
         allow read: if isOwner(mid) || isMember() || isBot();
-        allow create: if isOwner(mid) && memberFields(request.resource.data) && (
+        allow create: if memberFields(request.resource.data) && ((isOwner(mid) && (
           // the webmaster, when the guild page sets itself up (first: site/config isn't there yet then)
           (viaOf(request.resource.data) == 'game' && request.resource.data.status == 'webmaster' && isWebmaster()
             && get(guildDoc()).data.owner == request.auth.uid)
@@ -137,21 +157,43 @@ service cloud.firestore {
           || (viaOf(request.resource.data) == 'game' && rankGives(request.resource.data.status) && gid == siteGuild())
           // anyone else: ask with the invite link; an officer approves
           || (viaOf(request.resource.data) == 'invite' && request.resource.data.status == 'pending'
-            && exists(inviteDoc()) && request.resource.data.code == get(inviteDoc()).data.code));
+            && exists(inviteDoc()) && request.resource.data.code == get(inviteDoc()).data.code)))
+          // Discord-only: the bot files a player's own request (they asked in Discord, with characters the worker found on
+          // the guild's roster); an officer lets them in (below)
+          || (isBot() && gid == siteGuild() && discordId(mid) && request.resource.data.status == 'pending'
+            && !request.resource.data.keys().hasAny(['chars', 'by', 'at', 'raid', 'until', 'gone', 'chk'])));
         allow update: if memberFields(request.resource.data) && (
+          // Discord-only: the bot's check of the guild roster (each day, and when the player signs up after a day without
+          // one); for a blocked player it only clears what an earlier check found. (The bot's branches come first in these
+          // rules: they read fewer documents, and one commit's rules may read 20 at most.)
+          (isBot() && discordId(mid) && request.resource.data.status == resource.data.status
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['raid', 'until', 'gone', 'chk'])
+            && (resource.data.status == 'member' || (resource.data.status == 'blocked'
+              && request.resource.data.get('raid', false) == false && request.resource.data.get('until', 0) == 0))
+            && gid == siteGuild())
           // your own: rename, nothing else changes
-          (isOwner(mid) && request.resource.data.status == resource.data.status && viaOf(request.resource.data) == viaOf(resource.data))
+          || (isOwner(mid) && request.resource.data.status == resource.data.status && viaOf(request.resource.data) == viaOf(resource.data))
           // your own: the status your in-game rank gives now (also a guest or a request that joined the guild in the game)
           || (isOwner(mid) && resource.data.status != 'blocked' && viaOf(request.resource.data) == 'game'
             && rankGives(request.resource.data.status) && gid == siteGuild())
-          // officers: approve a guest's request, or block someone below them; only the status changes
+          // officers: approve a guest's request, or block someone below them; only the status changes (a Discord-only
+          // player is let in with their characters, below)
           || (isOfficer() && !isOwner(mid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) && (
-            (resource.data.status == 'pending' && request.resource.data.status == 'member')
+            (resource.data.status == 'pending' && request.resource.data.status == 'member' && !discordId(mid))
             || (resource.data.status in ['pending', 'member'] && request.resource.data.status == 'blocked')
-            || (isLeader() && resource.data.status == 'officer' && request.resource.data.status == 'blocked'))));
+            || (isLeader() && resource.data.status == 'officer' && request.resource.data.status == 'blocked')))
+          // Discord-only: an officer lets a player in, or changes their characters (the worker writes it as the officer,
+          // after finding the characters on the guild's roster). The roster check comes right after, so raid and until
+          // start empty: an officer can't make anyone a Raider.
+          || (isOfficer() && discordId(mid) && resource.data.status in ['pending', 'member'] && request.resource.data.status == 'member'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'name', 'ask', 'chars', 'by', 'at', 'raid', 'until', 'gone', 'chk'])
+            && request.resource.data.by == request.auth.uid && request.resource.data.get('raid', false) == false && request.resource.data.get('until', 0) == 0));
         // Leave or cancel your request (not when blocked). Officers remove guests and requests, and lift a block: a player
         // who is in the guild in the game then joins again by themself.
-        allow delete: if (isOwner(mid) && resource.data.status != 'blocked')
+        allow delete: if
+          // Discord-only: the player deletes their data from Discord (/bisbound), or links a BiSbound account; a block stays
+          (isBot() && discordId(mid) && resource.data.status != 'blocked' && gid == siteGuild())
+          || (isOwner(mid) && resource.data.status != 'blocked')
           || (isOfficer() && !isOwner(mid) && resource.data.status in ['pending', 'member', 'blocked'])
           || (isLeader() && !isOwner(mid) && resource.data.status == 'officer');
       }
@@ -225,6 +267,17 @@ service cloud.firestore {
           return d.at is number && ((resource != null && resource.data.at == d.at)
             || (d.at > request.time.toMillis() - 600000 && d.at < request.time.toMillis() + 600000));
         }
+        // Discord-only: the bot signs up a player an officer let in, while the roster check still finds them (until), as
+        // one of their characters, and for a Raiders-only event only when the roster gives them Raider rank or higher
+        function discordSignup(d) {
+          let m = get(memberDoc(d.uid)).data;
+          return isBot() && gid == siteGuild() && discordId(d.uid)
+            && m.get('via', 'game') == 'discord' && m.status == 'member' && m.get('until', 0) > request.time.toMillis()
+            && d.name == m.name && d.charId in m.get('chars', {})
+            && m.chars[d.charId].n == d.char && m.chars[d.charId].c == d.cls
+            && (d.get('raiders', false) == false || m.get('raid', false) == true)
+            && stillOpen(d) && fairAt(d);
+        }
         function signupFields(d) {
           return d.keys().hasOnly(['eid', 'uid', 'name', 'charId', 'char', 'cls', 'spec', 'role', 'status', 'note', 'pick', 'raiders', 'at'])
             && d.eid is string && sid == d.eid + '_' + d.uid
@@ -236,19 +289,24 @@ service cloud.firestore {
         allow get: if isBot() || (isMember() && seesOne());
         allow list: if isBot() || (isMember() && sees(resource.data));
         // your own sign-up; you can't pick yourself, only clear the officers' pick; a Raiders-only event only as a Raider
-        allow create: if isMember() && request.resource.data.uid == request.auth.uid
+        allow create: if (isMember() && request.resource.data.uid == request.auth.uid
           && signupFields(request.resource.data) && request.resource.data.pick == ''
           && (isRaider() || request.resource.data.get('raiders', false) == false)
-          && stillOpen(request.resource.data) && fairAt(request.resource.data);
+          && stillOpen(request.resource.data) && fairAt(request.resource.data))
+          || (signupFields(request.resource.data) && request.resource.data.pick == '' && discordSignup(request.resource.data));
         allow update: if (signupFields(request.resource.data) && (
           (isMember() && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid
             && request.resource.data.pick in [resource.data.pick, '']
             && (isRaider() || request.resource.data.get('raiders', false) == false)
             && stillOpen(request.resource.data) && fairAt(request.resource.data))
           // officers only change the pick
-          || (isOfficer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pick']))))
+          || (isOfficer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pick']))
+          // Discord-only: the bot, as on create; the officers' pick stays or is cleared
+          || (resource.data.uid == request.resource.data.uid && request.resource.data.pick in [resource.data.pick, '']
+            && discordSignup(request.resource.data))))
           || raidersFix(resource.data.eid);
-        allow delete: if (signedIn() && resource.data.uid == request.auth.uid) || isOfficer();
+        allow delete: if (isBot() && discordId(resource.data.uid))
+          || (signedIn() && resource.data.uid == request.auth.uid) || isOfficer();
       }
 
       // Soft reserves for an event. Document id: {eventId}_{uid}. Your own, while sign-ups are open and you're signed up as
@@ -314,7 +372,8 @@ service cloud.firestore {
         allow read, write: if isBot();
       }
       // A Discord account linked to a player. Document id: the Discord account's id. Only the bot writes them (after the
-      // player confirmed it on the site); you see and remove your own, officers remove anyone's.
+      // player confirmed it on the site, or for a Discord-only player: uid discord-<id>); you see and remove your own,
+      // officers remove anyone's.
       match /dlinks/{did} {
         allow read: if isBot() || (signedIn() && resource.data.uid == request.auth.uid) || isOfficer();
         allow create, update: if isBot();

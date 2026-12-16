@@ -190,6 +190,8 @@
     slot: 'head',
     join: null,          // { gid, code, name } from an invite link
     dlink: null,         // { code, name, exp, busy } from the Discord bot's "Link to BiSbound" button
+    dchars: null,        // Manage: the Discord-only player whose characters form is open (their uid)
+    dvBusy: null,        // Manage: the Discord-only player the worker is looking up right now (their uid)
     gfilter: 'all',
     lootView: null,      // a raid event's Soft reserve tab: 'pick' (reserve items), 'all' (all reserves), 'needs'; null = by the state
     srScope: null,       // the reserve picker: 'up', 'cls', 'all'; null = your upgrades if any, else what your class can use
@@ -2430,24 +2432,63 @@
     const t = Number(card.updatedAt) || 0;
     return t ? `<span title="${esc(new Date(t).toLocaleString('en-GB'))}">${what}${card.by === 'roster' ? ' from Battle.net' : ''} ${ago(t)}</span>` : '';
   }
+  // Discord-only players: guild members without a BiSbound account, who sign up with the Discord bot's buttons. Their member
+  // document is members/discord-<Discord account id>, via 'discord': an officer let them in with the characters they play
+  // (chars: names and classes, no cards), and the worker's daily look at the guild roster on Battle.net keeps them going
+  // (until) and says whether one of their characters has Raider rank or higher there (raid).
+  const isDiscordOnly = m => !!m && m.via === 'discord';
+  const discordUid = u => /^discord-\d{5,25}$/.test(String(u || ''));
+  const onRosterNow = m => Number(m.until) > Date.now();
+  const DISCORD_CHIP = '<span class="chip wing" title="Signs up with the Discord bot, without a BiSbound account">Discord</span>';
+  // a Discord-only player's characters, the main one (their member name) first: { id, n (name), c (class), gone (not on the roster) }
+  function discordChars(m) {
+    const gone = new Set(Array.isArray(m.gone) ? m.gone : []);
+    return Object.entries(m.chars && typeof m.chars === 'object' ? m.chars : {}).filter(([, v]) => v && typeof v.n === 'string')
+      .map(([id, v]) => ({ id, n: v.n, c: v.c, gone: gone.has(id) }))
+      .sort((a, b) => (b.n === m.name) - (a.n === m.name) || a.n.localeCompare(b.n));
+  }
+  // can sign up from Discord for this event right now: let in, still on the roster, the bot on and taking their sign-ups,
+  // and for a Raiders-only event with Raider rank on the roster and a Raider channel (where the bot posts those)
+  const discordCanSign = (m, e) => m.status === 'member' && onRosterNow(m) && !!(G.discord && G.discord.on && G.discord.donly)
+    && (!e || !e.raiders || (m.raid === true && !!G.discord.rchannel));
   // Sees Raiders-only events, as far as the roster knows: an officer, the leader or the webmaster, or a member whose best
-  // character is a Raider or higher (from Battle.net). For attendance only: firestore.rules decide who sees what.
-  const raiderMember = m => ['officer', 'owner', 'webmaster'].includes(m.status) || (m.status === 'member' && (r => r != null && r <= RAIDER_RANK)(bestRank(m.uid)));
+  // character is a Raider or higher (from Battle.net); a Discord-only player while the worker's roster check gives them
+  // Raider rank. For attendance only: firestore.rules decide who sees what.
+  const raiderMember = m => (isDiscordOnly(m) ? m.status === 'member' && m.raid === true && onRosterNow(m)
+    : ['officer', 'owner', 'webmaster'].includes(m.status) || (m.status === 'member' && (r => r != null && r <= RAIDER_RANK)(bestRank(m.uid))));
   // A player's best rank in the guild in the game (the lowest number) among their characters on the roster; null if none is known
   const bestRank = id => G.cards.reduce((r, x) => (x.uid === id && Number.isInteger(x.rank) && (r == null || x.rank < r) ? x.rank : r), null);
   // the name of that rank when the roster names it (GAME_RANKS), for a member: officers and the guild leader keep theirs
   const rankName = m => (m.status === 'member' && GAME_RANKS[bestRank(m.uid)]) || null;
-  const memberChip = m => { const r = rankName(m); return r ? `<span class="chip grank" title="Their rank in the guild in the game">${esc(r)}</span>` : statusChip(m.status); };
+  const memberChip = m => {
+    const r = rankName(m);
+    return (r ? `<span class="chip grank" title="Their rank in the guild in the game">${esc(r)}</span>` : statusChip(m.status)) + (isDiscordOnly(m) ? ` ${DISCORD_CHIP}` : '');
+  };
+  // A Discord-only player's characters on the roster: names and classes only (no card, so no BiS bar and no page)
+  function discordRosterChars(m) {
+    const on = onRosterNow(m);
+    return discordChars(m).map(c => `<div class="mchar">${CLASSES[c.c] ? `<img src="${ICON('classicon_' + c.c, 'small')}" alt="">` : '<span></span>'}
+        <span class="mname" style="color:${classColor(c.c)}">${esc(c.n)}</span> <span class="muted">${esc((CLASSES[c.c] || {}).name || '')}${c.gone && on ? ' · not on the roster' : ''}</span></div>`).join('')
+      + `<div class="mupd muted">Signs up through Discord${!on ? ' · not on the guild roster right now' : m.raid === true ? ' · Raider rank on the guild roster' : ''}</div>`;
+  }
   function renderRoster() {
     const byUid = new Map();
     for (const card of G.cards) { if (!byUid.has(card.uid)) byUid.set(card.uid, []); byUid.get(card.uid).push(card); }
     const named = m => (rankName(m) ? bestRank(m.uid) : 99); // members with a named rank (Raider) before the others
     const members = G.members.filter(m => approvedStatus(m.status)).sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || named(a) - named(b) || a.name.localeCompare(b.name));
     const me = cloud.user && cloud.user.uid;
+    const dOnly = members.filter(isDiscordOnly);
+    const nChars = G.cards.length + dOnly.reduce((n, m) => n + discordChars(m).length, 0);
     return `<section class="frame">
-      <div class="frame-title">Roster<small>${plural(members.length, 'member')} · ${plural(G.cards.length, 'character')}</small></div>
+      <div class="frame-title">Roster<small>${plural(members.length, 'member')}${dOnly.length ? ` (${dOnly.length} through Discord only)` : ''} · ${plural(nChars, 'character')}</small></div>
       <div class="roster">${members.map(m => {
         const cards = (byUid.get(m.uid) || []).sort((a, b) => a.name.localeCompare(b.name));
+        if (!cards.length && isDiscordOnly(m)) {
+          return `<div class="member">
+          <div class="mhead"><b>${esc(m.name)}</b> ${memberChip(m)}${attChip(m.uid)}</div>
+          ${discordRosterChars(m)}
+        </div>`;
+        }
         return `<div class="member">
           <div class="mhead"><b>${esc(m.name)}</b> ${memberChip(m)}${m.uid === me ? ' <span class="chip">You</span>' : ''}${attChip(m.uid)}</div>
           ${cards.length ? cards.map(card => `<a class="mcard" href="${whoHref(card)}" data-act="who" data-id="${esc(cardIdOf(card))}" title="${esc(card.name)}'s gear, talents and needs"><div class="mchar"><img src="${ICON(specIcon(card.cls, card.spec), 'small')}" alt="">
@@ -2577,6 +2618,7 @@
     const answered = new Set(all.map(x => x.uid));
     for (const m of G.members) {
       if (!approvedStatus(m.status) || answered.has(m.uid)) continue;
+      if (isDiscordOnly(m) && !discordCanSign(m, e)) continue; // can't answer from Discord now: not waiting for them
       const a = awayOf(m.uid, day);
       if (a) absent.push({ m, away: a }); else none.push(m.name);
     }
@@ -2719,8 +2761,9 @@
       const signed = e.raiders ? new Set(G.signups.filter(x => x.eid === e.id).map(x => x.uid)) : null;
       for (const m of members) {
         const w = where.get(m.uid);
-        if (!w && e.start < msOf(m.joinedAt)) continue; // before they joined
+        if (!w && e.start < msOf(isDiscordOnly(m) && m.at ? m.at : m.joinedAt)) continue; // before they joined (Discord-only: before an officer let them in)
         if (signed && !signed.has(m.uid) && !raiderMember(m)) continue; // a Raiders-only raid they couldn't see (away or not)
+        if (signed && !signed.has(m.uid) && isDiscordOnly(m) && !(G.discord && G.discord.rchannel)) continue; // the bot didn't post it (no Raider channel): no button for them
         const t = map.get(m.uid) || { n: 0, raid: 0, bench: 0, noshow: 0, tent: 0, absent: 0, none: 0 };
         if (t.n >= ATT_N) continue;
         t.n++; t[w || 'none']++;
@@ -3125,13 +3168,14 @@
     const byBoss = new Map();
     for (const [id, rs] of x.srBy) { const b = bossOfDrop(id); if (!byBoss.has(b)) byBoss.set(b, []); byBoss.get(b).push([id, rs]); }
     const bosses = [...byBoss].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
-    const without = ins.filter(s => !x.srs.some(r => r.uid === s.uid));
+    const can = ins.filter(s => !discordUid(s.uid)); // a Discord-only player can't reserve (no sign-in on BiSbound)
+    const without = can.filter(s => !x.srs.some(r => r.uid === s.uid));
     return `${renderGargul(e, x)}
       <h3 class="sub-h">By boss <small>${x.srBy.size} item${x.srBy.size === 1 ? '' : 's'} reserved</small></h3>
       <div class="lootlist">${bosses.map(([b, list]) => `<div class="lboss"><div class="boss srbossname">${esc(b)}</div>${list
         .sort((p, q) => q[1].length - p[1].length || dropName(p[0]).localeCompare(dropName(q[0])))
         .map(([id, rs]) => { const it = dropIt(id); return `<div class="prow gneed">${slotIcon(it)}<div>${itemLink(it)}${x.hard.has(id) ? ' <span class="chip hr">Hard reserve</span>' : ''}<div class="whos srs">${rs.map(r => srChip(r, id)).join(' ')}</div></div><span class="count" title="${rs.length} roll for it">${rs.length > 1 ? rs.length : ''}</span></div>`; }).join('')}</div>`).join('')}</div>
-      <h3 class="sub-h">By player <small>${x.srs.length} of ${ins.length} reserved</small></h3>
+      <h3 class="sub-h">By player <small>${x.srs.length} of ${can.length} reserved</small></h3>
       <div class="srplayers">${[...x.srs].sort((a, b) => a.char.localeCompare(b.char)).map(r => `<div class="srp${r.uid === uid() ? ' mine' : ''}"><b style="color:${classColor(r.cls)}">${esc(r.char)}</b>${r.items.map(id => {
         const it = dropIt(id, r.cls);
         return `<span class="srit"><img src="${ICON(iconOf(it), 'small')}" alt="">${itemLink(it)}</span>`;
@@ -3196,17 +3240,18 @@
       const r = readiness(x), t = att.get(x.uid);
       return `<div class="rdrow${x.uid === uid() ? ' mine' : ''}">
         <span class="rdwho"><img src="${ICON(specIcon(x.cls, x.spec), 'small')}" alt="">${suName(x, ` title="${esc(x.name)} · ${esc(specLabel(x.cls, x.spec))}"`)}${tag ? `<small class="why">${tag}</small>` : ''}</span>
-        ${r ? `<span class="xp mini" title="${esc(rdyTitle(r))}"><span class="fill" style="width:${r.pct}%"></span><span class="txt">${r.pct}%</span></span>` : '<span class="rdc">\u2014</span>'}
+        ${r ? `<span class="xp mini" title="${esc(rdyTitle(r))}"><span class="fill" style="width:${r.pct}%"></span><span class="txt">${r.pct}%</span></span>` : `<span class="rdc"${discordUid(x.uid) ? ' title="Signs up through Discord, without BiSbound: no gear shared"' : ''}>\u2014</span>`}
         ${cell(r && r.ench, !r ? 'Enchants' : r.ench && !r.ench[1] ? 'Enchants: Battle.net hasn&#39;t synced this gear, and the guide lists none' : `Enchants: ${enchHow(r)}`)}${cell(r && r.cl, r && r.cl && !r.cl[1] ? 'Raid checklist: empty' : 'Raid checklist')}
         <span class="rdc" title="${t && t.n ? esc(attTitle(t)) : 'No guild raids yet'}">${t && t.n ? `${t.raid + t.bench}/${t.n}` : '\u2014'}</span>
       </div>`;
     };
     const head = '<div class="rdrow rdhead"><span>Player</span><span>BiS</span><span>Enchants</span><span>Checklist</span><span>Raids</span></div>';
     const rs = lu.raid.map(readiness).filter(Boolean), n = lu.raid.length;
+    const nGear = lu.raid.filter(x => !discordUid(x.uid)).length; // a Discord-only player shares no gear or checklist
     const done = k => rs.filter(r => r[k] && r[k][1] && r[k][0] >= r[k][1]).length;
     const others = [...lu.bench.map(b => [b.x, 'bench']), ...lu.tent.map(x => [x, 'tentative'])];
     return `${n ? `<div class="evcounts"><span>Average BiS ${rs.length ? Math.round(rs.reduce((a, r) => a + r.pct, 0) / rs.length) : 0}%</span>
-        <span class="${done('ench') === n ? 'ok' : ''}">All enchants ${done('ench')}/${n}</span><span class="${done('cl') === n ? 'ok' : ''}">Checklist done ${done('cl')}/${n}</span></div>` : ''}
+        ${nGear ? `<span class="${done('ench') === nGear ? 'ok' : ''}">All enchants ${done('ench')}/${nGear}</span><span class="${done('cl') === nGear ? 'ok' : ''}">Checklist done ${done('cl')}/${nGear}</span>` : ''}${n > nGear ? `<span>${n - nGear} through Discord (no gear shared)</span>` : ''}</div>` : ''}
       <p class="fineprint">Enchants: enchanted back, chest, wrists, hands, feet and weapon, as Battle.net last saw the gear (or the guide's enchants ticked on Raid Prep). Checklist: the raid night checklist on Raid Prep. Raids: of their last ${ATT_N} guild raids, how many they came to (the bench counts). \u2014: not shared yet.</p>
       ${n ? `<div class="rdtable">${head}${lu.raid.map(x => row(x, '')).join('')}</div>` : `<p class="fineprint">Nobody ${suOpen(e) ? 'has signed up yet' : 'signed up'}.</p>`}
       ${others.length ? `<h3 class="sub-h">Bench and tentative <small>${others.length}</small></h3><div class="rdtable">${head}${others.map(([x, t]) => row(x, t)).join('')}</div>` : ''}`;
@@ -3339,7 +3384,50 @@
     </section>`;
   }
 
-  // Officers only: guest requests, the invite link, blocking.
+  // A Discord-only player's name on Discord (their link), else their member name
+  const discordName = m => (G.dlinks.find(l => l.uid === m.uid) || {}).dname || m.name;
+  const nameKey = s => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  // Manage: the characters the worker looks a Discord-only player up with (Let in, or Characters once they're in). Its
+  // answer comes as a toast (discordVouch).
+  function discordForm(m, names, label) {
+    const u = esc(m.uid), busy = UI.dvBusy === m.uid, pending = m.status === 'pending', wait = !!UI.dvBusy; // one look-up at a time
+    return `<form class="addform" data-form="dvouch" data-keep="dv:${u}" data-uid="${u}"${pending ? '' : ' style="flex-basis:100%;margin-top:0.375rem"'}>
+        <label class="full">Characters (first and last name, comma-separated; the first is their main)<input type="text" name="names" required maxlength="250" autocomplete="off" value="${esc(names.join(', '))}"></label>
+        <div class="full row" style="margin:0"><button class="btn sm" type="submit" ${wait ? 'disabled' : ''}>${busy ? 'Looking them up…' : label}</button>${pending
+          ? `<button class="btn dark sm" type="button" data-act="gkick" data-uid="${u}">Decline</button>`
+          : `<button class="btn dark sm" type="button" data-act="dchars" data-uid="${u}">Cancel</button>`}</div>
+      </form>`;
+  }
+  // Manage: a Discord-only player's request: who asked (their Discord name), when, the characters they asked with, and the
+  // form to let them in. A character of someone on BiSbound is flagged: that player may rather link their Discord account.
+  function discordAsk(m) {
+    const ask = Array.isArray(m.ask) ? m.ask.filter(s => typeof s === 'string') : [];
+    const keys = new Set(ask.map(nameKey));
+    const also = G.cards.filter(c => keys.has(nameKey(c.name)) && !discordUid(c.uid))
+      .map(c => [c.name, (G.members.find(x => x.uid === c.uid) || {}).name]).filter(([, who]) => who);
+    return `<div class="member" style="margin-bottom:0.5rem">
+      <div class="mhead"><b>${esc(discordName(m))}</b> ${DISCORD_CHIP}${m.joinedAt ? ` <small class="muted">asked ${esc(ago(msOf(m.joinedAt)))}</small>` : ''}</div>
+      <p class="fineprint" style="margin:0 0 0.375rem">Asked to sign up as ${ask.length ? ask.map(n => `<b>${esc(n)}</b>`).join(', ') : 'no character they named'}.</p>
+      ${also.map(([c, who]) => `<p class="fineprint" style="margin:0 0 0.375rem"><span class="chip ex" style="white-space:normal">${esc(c)}: also on BiSbound as ${esc(who)}'s character</span></p>`).join('')}
+      ${discordForm(m, ask, 'Let in')}
+    </div>`;
+  }
+  // Manage: a Discord-only player who is in (or blocked): their characters, what the roster check found, and who let them in
+  function discordMemberRow(m) {
+    const u = esc(m.uid), chars = discordChars(m), on = onRosterNow(m), live = m.status === 'member';
+    const by = m.by ? G.members.find(x => x.uid === m.by) : null;
+    const looked = m.chk ? `, ${ago(Number(m.chk))}` : '';
+    const act = m.status === 'blocked' ? `<button class="btn dark sm" data-act="gunblock" data-uid="${u}">Let back in</button>`
+      : `<button class="btn dark sm" data-act="dchars" data-uid="${u}" aria-expanded="${UI.dchars === m.uid}">Characters</button><button class="btn dark sm" data-act="gkick" data-uid="${u}">Remove</button><button class="btn dark sm" data-act="gblock" data-uid="${u}">Block</button>`;
+    return `<div class="member mrow"><b>${esc(m.name)}</b> ${statusChip(m.status)} ${DISCORD_CHIP}${live && on && m.raid === true
+      ? ` <span class="chip grank" title="One of their characters has Raider rank or higher on the guild roster in the game: they can sign up for Raiders-only events${esc(looked)}">Raider (guild roster)</span>` : ''}${live && !on
+      ? ` <span class="chip ex" title="The daily look at the guild roster on Battle.net doesn't find their characters in the guild${esc(looked)}: they can't sign up until it does">Not on the guild roster</span>` : ''}
+        <span class="mact">${act}</span>
+        ${chars.length || by ? `<span class="fineprint" style="flex-basis:100%">${chars.map(c => `<span style="color:${classColor(c.c)}">${esc(c.n)}</span>${c.gone && on ? ' <span class="muted">(not on the roster)</span>' : ''}`).join(', ')}${m.at ? ` · let in ${esc(ago(Number(m.at)))}` : ''}${by ? ` · characters last set by ${esc(by.name)}` : ''}</span>` : ''}
+        ${live && UI.dchars === m.uid ? discordForm(m, chars.map(c => c.n), 'Save characters') : ''}
+      </div>`;
+  }
+  // Officers only: guest requests, Discord requests (players without a BiSbound account), the invite link, blocking.
   function renderManage(pending) {
     const me = uid();
     const leader = leaderStatus(G.me.status);
@@ -3347,17 +3435,27 @@
     const members = G.members.filter(m => m.status !== 'pending' && m.uid !== me && STATUS_ORDER[m.status] !== undefined)
       .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.name.localeCompare(b.name));
     const guildName = SITE ? SITE.name : 'the guild';
+    // a Discord-only player's request is never a guest's: they're let in with their characters (the worker), not "Let in"
+    const guests = pending.filter(m => !isDiscordOnly(m)), asks = pending.filter(isDiscordOnly);
+    const donly = !!(G.discord && G.discord.donly);
     return `<section class="frame">
-      <div class="frame-title">Guest requests<small>${pending.length ? `${plural(pending.length, 'person')} asked to join with your invite link` : 'People who open your invite link show up here'}</small></div>
-      ${pending.length ? pending.map(m => `<div class="member pending"><b>${esc(m.name)}</b>
+      <div class="frame-title">Guest requests<small>${guests.length ? `${plural(guests.length, 'person')} asked to join with your invite link` : 'People who open your invite link show up here'}</small></div>
+      ${guests.length ? guests.map(m => `<div class="member pending"><b>${esc(m.name)}</b>
         <span class="mact"><button class="btn sm" data-act="gapprove" data-uid="${esc(m.uid)}">Let in</button><button class="btn dark sm" data-act="gkick" data-uid="${esc(m.uid)}">Decline</button></span></div>`).join('') : '<p class="empty-note">Nobody is waiting right now.</p>'}
       <h3 class="sub-h">Invite a guest</h3>
       <p class="fineprint">Members of ${esc(guildName)} join by themselves when they sign in with Battle.net. This link is for guests: people outside the guild you want to let in. You approve each request.</p>
       <div class="row invite"><input readonly id="inviteLink" value="${esc(link)}" aria-label="Invite link"><button class="btn" data-act="gcopy">Copy link</button><button class="btn dark sm" data-act="grotate" title="The old link stops working">New link</button></div>
     </section>
+    ${asks.length || donly ? `<section class="frame">
+      <div class="frame-title">Discord requests<small>${asks.length ? `${plural(asks.length, 'player')} asked in Discord to sign up there without BiSbound` : 'Players without a BiSbound account who ask in Discord show up here'}</small></div>
+      ${donly ? '' : '<p class="fineprint">Signing up without BiSbound is off, so the players you let in can\'t sign up until it\'s on again (see Discord, below).</p>'}
+      ${asks.length ? asks.map(discordAsk).join('') : '<p class="empty-note">Nobody is waiting right now.</p>'}
+      <p class="fineprint">Let in looks the characters up on Battle.net and keeps the ones in ${esc(guildName)}; the first is their main, the name the guild sees. They then sign up with the buttons under events in Discord, as one of these characters, while the daily look at the guild roster finds them in the guild (Raiders-only events: with Raider rank or higher there). Decline deletes the request.</p>
+    </section>` : ''}
     <section class="frame">
       <div class="frame-title">Members<small>Leader and officers come from the in-game ranks, at each sign-in</small></div>
       ${members.length ? `<div class="roster">${members.map(m => {
+        if (isDiscordOnly(m)) return discordMemberRow(m);
         const guest = m.via === 'invite';
         const act = m.status === 'blocked' ? `<button class="btn dark sm" data-act="gunblock" data-uid="${esc(m.uid)}">Let back in</button>`
           : guest ? `<button class="btn dark sm" data-act="gkick" data-uid="${esc(m.uid)}">Remove</button>`
@@ -3365,7 +3463,8 @@
         return `<div class="member mrow"><b>${esc(m.name)}</b> ${statusChip(m.status)}${guest ? ' <span class="chip">Guest</span>' : ''}
           ${act ? `<span class="mact">${act}</span>` : ''}</div>`;
       }).join('')}</div>` : '<p class="empty-note">No other members yet. They show up when they sign in.</p>'}
-      <p class="fineprint">Blocking takes someone off the guild pages, even while they're in the guild in the game. Let them back in to undo it.</p>
+      <p class="fineprint">Blocking takes someone off the guild pages, even while they're in the guild in the game. Let them back in to undo it.${members.some(isDiscordOnly)
+        ? ' Players marked Discord sign up there without BiSbound: Characters changes who they sign up as (looked up on Battle.net again), Remove deletes their entry and sign-ups (they can ask again), Block also stops them asking again.' : ''}</p>
     </section>
     ${discordManage()}`;
   }
@@ -3375,8 +3474,10 @@
     if (!d || !d.server) {
       return `<section class="frame">${head}<p class="fineprint">Not set up yet. It needs the guild's Discord server and the BiSbound worker on Cloudflare: see "Discord" at the top of tools/bnet-worker.js.</p></section>`;
     }
-    const members = G.members.filter(m => approvedStatus(m.status));
-    const linked = new Set(G.dlinks.map(l => l.uid));
+    // Discord-only players are counted apart: their link to the bot is all they have, so they're never "not linked"
+    const all = G.members.filter(m => approvedStatus(m.status));
+    const members = all.filter(m => !isDiscordOnly(m)), dOnly = all.length - members.length;
+    const linked = new Set(G.dlinks.filter(l => !discordUid(l.uid)).map(l => l.uid));
     const not = members.filter(m => !linked.has(m.uid)).map(m => m.name).sort((a, b) => a.localeCompare(b));
     const day = ms => new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
     const how = [
@@ -3387,8 +3488,11 @@
     return `<section class="frame">${head}
       <p>${d.on ? `Posting events in <b>#${esc(d.chName || 'a channel')}</b>, two weeks ahead` : 'Not posting events: turned off'}${d.by ? ` (set up by ${esc(d.by)}${d.at ? `, ${day(d.at)}` : ''})` : ''}.</p>
       ${d.on ? `<p>${d.rchannel ? `Raiders-only events go in <b>#${esc(d.rchName || 'a channel')}</b>${d.rrole ? ', mentioning a role' : ''}: make sure only Raiders and officers can see that channel in Discord.` : 'Raiders-only events aren\'t posted in Discord: run <b>/bisbound-setup raiders:True</b> in a channel only Raiders and officers can see.'}</p>` : ''}
+      ${d.on ? `<p>${d.donly && d.ochannel ? `Requests to sign up without BiSbound go to <b>#${esc(d.ochName || 'a channel')}</b>: officers who linked their Discord account can let them in there.`
+        : 'Signing up without BiSbound is off: run <b>/bisbound-setup officers:True</b> in a private officers\' channel to turn it on.'}</p>` : ''}
       ${d.on ? `<p class="fineprint">${how.join('; ').replace(/^./, c => c.toUpperCase())}. Change it with <b>/bisbound-setup</b> in Discord (needs Manage Server).</p>` : '<p class="fineprint">Start it again with <b>/bisbound-setup</b> in Discord.</p>'}
-      <p>${linked.size ? `${members.filter(m => linked.has(m.uid)).length} of ${plural(members.length, 'member')} linked their Discord account.` : 'No one linked their Discord account yet: the first sign-up button they click asks for it.'}</p>
+      <p>${linked.size ? `${members.filter(m => linked.has(m.uid)).length} of ${plural(members.length, 'member')} linked their Discord account.` : 'No one linked their Discord account yet: the first sign-up button they click asks for it.'}${dOnly
+        ? ` ${dOnly === 1 ? '1 player signs' : `${dOnly} players sign`} up through Discord only, without BiSbound.` : ''}</p>
       ${not.length && linked.size ? `<details data-fold="dnot"${UI.folds.has('dnot') ? ' open' : ''}><summary>Not linked (${not.length})</summary><p class="fineprint">${not.map(esc).join(', ')}</p></details>` : ''}
     </section>`;
   }
@@ -3868,18 +3972,33 @@
     gwish() { UI.gwish = !UI.gwish; render(); },
     gcopy() { copyField('inviteLink', 'Invite link copied'); },
     grotate() { if (confirm('Make a new invite link? The old link stops working.')) guildOp(rotateInvite); },
-    gapprove(b) { guildOp(() => setMember(b.dataset.uid, { status: 'member' })); },
+    gapprove(b) {
+      const m = G.members.find(x => x.uid === b.dataset.uid);
+      if (m && !isDiscordOnly(m)) guildOp(() => setMember(m.uid, { status: 'member' })); // a Discord request: Let in with its characters
+    },
     gblock(b) {
       const m = G.members.find(x => x.uid === b.dataset.uid);
-      if (m && confirm(`Block ${m.name}? They lose the guild pages, even while they're in the guild in the game, until an officer lets them back in.`)) guildOp(() => blockMember(m.uid));
+      if (m && confirm(isDiscordOnly(m) ? `Block ${m.name}? Their sign-ups are deleted, and they can't sign up from Discord or ask again until an officer lets them back in.`
+        : `Block ${m.name}? They lose the guild pages, even while they're in the guild in the game, until an officer lets them back in.`)) guildOp(() => blockMember(m.uid));
     },
+    // lifting a block deletes the member document: a Discord-only player then asks again (an officer lets them in)
     gunblock(b) {
       const m = G.members.find(x => x.uid === b.dataset.uid);
-      if (m && confirm(`Let ${m.name} back in?${m.via === 'invite' ? ' As a guest, they ask again with the invite link.' : ' They join again the next time they open BiSbound.'}`)) guildOp(() => fb.fsM.deleteDoc(ref('guilds', G.gid, 'members', m.uid)));
+      if (m && confirm(`Let ${m.name} back in?${m.via === 'invite' ? ' As a guest, they ask again with the invite link.'
+        : isDiscordOnly(m) ? ' Their entry is deleted: they ask again in Discord (Sign up without BiSbound), and an officer lets them in.'
+        : ' They join again the next time they open BiSbound.'}`)) guildOp(() => fb.fsM.deleteDoc(ref('guilds', G.gid, 'members', m.uid)));
     },
     gkick(b) {
       const m = G.members.find(x => x.uid === b.dataset.uid);
-      if (m && confirm(m.status === 'pending' ? `Decline ${m.name}'s request?` : `Remove ${m.name} from the guild?`)) guildOp(() => removeMember(m.uid));
+      if (m && confirm(m.status === 'pending' ? `Decline ${isDiscordOnly(m) ? discordName(m) : m.name}'s request?`
+        : isDiscordOnly(m) ? `Remove ${m.name}? Their entry and sign-ups are deleted; they can ask again in Discord.` : `Remove ${m.name} from the guild?`)) guildOp(() => removeMember(m.uid));
+    },
+    dchars(b) {
+      const u = b.dataset.uid;
+      UI.dchars = UI.dchars === u ? null : u;
+      render();
+      const f = UI.dchars && app.querySelector(`form[data-form="dvouch"][data-uid="${CSS.escape(u)}"] input[name="names"]`);
+      if (f) f.focus();
     },
     gleave() {
       const pending = G.me && G.me.status === 'pending';
@@ -4029,10 +4148,18 @@
       if (r.status === 200) {
         UI.dlink = null; history.replaceState(null, '', tabHash());
         dlinkRenewed = true;
-        toast(`Linked to ${esc(r.dname || d.name)} on Discord. The sign-up buttons there sign you up here now.`);
+        // it signed up from Discord without BiSbound before: the worker moved those sign-ups to you (moved: their events)
+        const moved = Array.isArray(r.moved) ? r.moved.filter(x => typeof x === 'string') : null;
+        const lost = Number.isInteger(r.lost) && r.lost > 0 ? r.lost : 0; // open ones that didn't move (over 16, or refused)
+        if (moved) discordSync(moved);
+        toast(`Linked to ${esc(r.dname || d.name)} on Discord. The sign-up buttons there sign you up here now.${!moved ? ''
+          : moved.length ? ` ${moved.length === 1 ? 'Your sign-up' : `Your ${moved.length} sign-ups`} from Discord without BiSbound moved to your account.`
+          : ' Your entry for signing up without BiSbound is gone: you sign up as yourself now.'}${moved && lost
+          ? ` <b>${lost === 1 ? '1 sign-up' : `${lost} sign-ups`} for open events didn't move</b> (more than 16, or a Raiders-only event you can't sign up for): sign up for ${lost === 1 ? 'it' : 'those'} again on the calendar.` : ''}`, null, moved ? 12000 : 6000);
       } else {
         toast(r.error === 'code' ? 'This link is too old. Click a sign-up button in Discord again for a new one.'
           : r.error === 'member' ? 'Only members of the guild here can link their Discord account.'
+          : r.error === 'stale' ? 'Your sign-in on BiSbound is more than 14 days old, and your Discord-only sign-ups move to your account as you: sign out, sign in again, then click the link in Discord again.'
           : 'Couldn\'t link it. Try again in a minute.');
       }
       render();
@@ -4256,6 +4383,7 @@
       return;
     }
     if (kind === 'signup') { saveSignup(f, f.dataset.cur, 'keep'); return; }
+    if (kind === 'dvouch') { discordVouch(f, data.names); return; }
     if (kind === 'away') { f.reset(); saveAway(data); return; }
     if (kind === 'bnetchar') {
       const x = (bnetList() || [])[Number(data.i)];
@@ -5189,6 +5317,12 @@
   // what someone leaving takes along: their sign-ups (the bot's posts follow) and their Discord link
   const upcomingOf = u => G.signups.filter(x => x.uid === u).map(x => x.eid).filter(eid => { const e = G.events.find(y => y.id === eid); return e && evEnd(e) > Date.now(); });
   async function dropDlinks(u, gid = G.gid) { for (const l of G.dlinks.filter(x => x.uid === u)) await fb.fsM.deleteDoc(ref('guilds', gid, 'dlinks', l.id)).catch(() => {}); }
+  // A Discord-only player declined, removed or blocked here: the bot's notice in the officers' channel says so, and a
+  // declined or removed player's Battle.net ids go now (else at the bot's next daily check)
+  function discordGone(u, act, name) {
+    const did = (/^discord-(\d{5,25})$/.exec(u || '') || [])[1];
+    if (did && G.discord) workerPost('discord/vouch', { did, act, name: String(name || '').slice(0, 100) }).catch(() => {});
+  }
   async function blockMember(m) {
     const evs = upcomingOf(m);
     await fb.fsM.deleteDoc(ref('guilds', G.gid, 'away', m)).catch(() => {});
@@ -5198,10 +5332,12 @@
     discordSync(evs);
     for (const card of G.cards.filter(x => x.uid === m)) await fb.fsM.deleteDoc(ref('guilds', G.gid, 'chars', `${m}_${card.charId}`));
     await setMember(m, { status: 'blocked' });
+    discordGone(m, 'blocked');
   }
   const setMember = (m, data) => fb.fsM.setDoc(ref('guilds', G.gid, 'members', m), data, { merge: true });
   async function removeMember(m) {
-    const evs = upcomingOf(m);
+    const evs = upcomingOf(m), was = G.members.find(x => x.uid === m);
+    const gone = was && discordUid(m) ? [was.status === 'pending' ? 'declined' : 'removed', was.status === 'pending' ? discordName(was) : was.name] : null; // (before its link goes)
     await fb.fsM.deleteDoc(ref('guilds', G.gid, 'away', m)).catch(() => {});
     for (const su of G.signups.filter(x => x.uid === m)) await fb.fsM.deleteDoc(ref('guilds', G.gid, 'signups', `${su.eid}_${m}`)).catch(() => {});
     for (const r of G.reserves.filter(x => x.uid === m)) await fb.fsM.deleteDoc(ref('guilds', G.gid, 'reserves', `${r.eid}_${m}`)).catch(() => {});
@@ -5209,6 +5345,44 @@
     discordSync(evs);
     for (const card of G.cards.filter(x => x.uid === m)) await fb.fsM.deleteDoc(ref('guilds', G.gid, 'chars', `${m}_${card.charId}`));
     await fb.fsM.deleteDoc(ref('guilds', G.gid, 'members', m));
+    if (gone) discordGone(m, ...gone);
+  }
+  // Officers: let a Discord-only player in, or change the characters they sign up as. The worker looks the names up on
+  // Battle.net, keeps the ones in the guild, saves them as you (firestore.rules check that you're an officer) and checks
+  // the guild roster for them right away. The member list follows by itself.
+  async function discordVouch(f, text) {
+    const u = f && f.dataset.uid, m = G.members.find(x => x.uid === u), did = (/^discord-(\d{5,25})$/.exec(u || '') || [])[1];
+    if (!G.officer || !m || !did || UI.dvBusy) return;
+    const names = [];
+    for (const s of String(text || '').split(/[,;\n]+/)) {
+      const n = s.trim().replace(/\s+/g, ' ');
+      if (n && !names.some(x => nameKey(x) === nameKey(n))) names.push(n);
+    }
+    if (!names.length) { toast('Type their characters: first and last name, comma-separated.'); return; }
+    if (names.length > 5) { toast('At most 5 characters.'); return; }
+    const asked = m.status === 'pending', who = asked ? discordName(m) : m.name;
+    UI.dvBusy = u; render();
+    let r;
+    try { r = await workerPost('discord/vouch', { did, names, main: names[0] }); } catch { r = { status: 0 }; }
+    UI.dvBusy = null;
+    const list = a => (Array.isArray(a) ? a.filter(x => typeof x === 'string').map(x => `<b>${esc(x)}</b>`).join(', ') : '');
+    const guild = esc(SITE ? SITE.name : 'the guild');
+    if (r.status === 200) {
+      if (UI.dchars === u) UI.dchars = null;
+      const found = (Array.isArray(r.found) ? r.found : []).filter(x => x && typeof x.name === 'string')
+        .map(x => `<b>${esc(x.name)}</b> (${esc((CLASSES[x.cls] || {}).name || 'class unknown')}${x.raider ? ', Raider rank on the roster' : ''})`).join(', ');
+      const missing = list(r.missing);
+      toast(`${asked ? `Let ${esc(who)} in as` : `${esc(who)} signs up as`} ${found || `<b>${esc(r.main || names[0])}</b>`}.${missing ? ` Not in ${guild} on Battle.net, so left out: ${missing}.` : ''}`, null, 10000);
+    } else {
+      toast(r.error === 'roster' ? `None of these is in the guild on Battle.net${list(r.missing) ? `: ${list(r.missing)}` : ''}. Check the first and last names; Battle.net only sees a guild change after they log out of the game.`
+        : r.error === 'taken' ? `<b>${esc(r.name || 'That character')}</b> already signs up through Discord for someone else.`
+        : r.error === 'officer' ? 'BiSbound didn\'t take you as an officer: sign in again.'
+        : r.error === 'gone' ? 'This request is gone: declined, or they withdrew it.'
+        : r.error === 'blizzard' ? 'Battle.net didn\'t answer. Try again in a few minutes.'
+        : r.status === 400 ? 'Check the names: first and last name, comma-separated, at most 5.'
+        : `Couldn't ${asked ? 'let them in' : 'save their characters'}${r.status ? ` (error ${r.status})` : ''}. Try again in a minute.`, null, 10000);
+    }
+    render();
   }
   async function leaveGuild() {
     const gid = G.gid;
