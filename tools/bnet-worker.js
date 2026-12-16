@@ -100,14 +100,16 @@
  * While it's off, that round asks Battle.net nothing and only deletes what Blizzard's 30 days ask (what a check found,
  * once 25 days old). /bisbound lets them delete their data, or link a BiSbound account (with a sign-in on the site at
  * most 14 days old), which moves their sign-ups for open events to it. No soft reserves, absences, notes or raid groups
- * from Discord for them. Setting it up:
+ * from Discord for them. Officers can also plan events from Discord: add, change and cancel them (step 7).
+ * Setting it up:
  *   1. https://discord.com/developers/applications: New Application, "BiSbound". Under Installation set Install Link to
  *      None; under Bot turn Public Bot off. Copy the Application ID and Public Key (General Information) and the bot's
  *      token (Bot: Reset Token) into the variables above.
  *   2. General Information: Interactions Endpoint URL = this worker's /discord address,
  *      e.g. https://bis-tracker-bnet.digifais.workers.dev/discord (Discord checks it right away: deploy the worker first).
- *   3. Open this worker's /discord/register address: it adds the commands and the class and spec icons (as the bot's
- *      emojis; the first time, it asks to be opened again for the rest), and links to adding the bot to your server.
+ *   3. Open this worker's /discord/register address: it adds the commands (/bisbound, /bisbound-setup, /bisbound-event)
+ *      and the class and spec icons (as the bot's emojis; the first time, it asks to be opened again for the rest), and
+ *      links to adding the bot to your server. Open it again after a new version of this worker adds a command.
  *   4. In the channel for events, type /bisbound-setup (needs Manage Server). Options: ping (a role to mention when an
  *      event is posted), reminder (hours before sign-ups close: mention the linked players who haven't answered; 0 is
  *      off, default 24), start (minutes before the start: mention the line-up; 0 off, default 30), off (stop posting).
@@ -118,11 +120,16 @@
  *      not the Discord role: the channel only decides who sees the post.
  *   5. The Cron Trigger every 15 minutes (see Clean-up): it posts events 14 days ahead, closes sign-ups on the posts,
  *      sends the reminders and deletes them after the event; on the round at 04:45 UTC, the Discord-only players' roster
- *      check.
+ *      check, and the officers' /bisbound-event previews that are over an hour old go.
  *   6. For Discord-only players: type /bisbound-setup officers:True in a private officers' channel (keep @everyone out):
  *      their requests come there, and the bot starts offering "Sign up without BiSbound". officers:True off:True turns
  *      it off (their data stays; they can't sign up while it's off; the requests posted in that channel are deleted).
- * POST /discord: what players click (Discord signs each request). GET /discord/register: step 3. From the site, with
+ *   7. /bisbound-event (shown to members with Manage Events; let an officer role use it under Server Settings →
+ *      Integrations): officers, the guild leader and the webmaster add, change and cancel events. BiSbound checks the
+ *      rank as for Let in. Times are EU realm time (Europe/Paris). A private preview comes first. It is written as the
+ *      officer, then posted at once when within the 14 days (only the first of the posts made at once mentions the
+ *      role; later weeks are posted two weeks before each, with the mention as usual).
+ * POST /discord: what players and officers click (Discord signs each request). GET /discord/register: step 3. From the site, with
  * the header Authorization: Bearer <Firebase ID token>: POST /discord/link { code } links the Discord account in a
  * "Link to BiSbound" button's code (the site's #dlink=<code>); without a code it renews the link after a sign-in. For a
  * Discord-only player it also moves their sign-ups for open events to the account and deletes the Discord-only entry
@@ -141,7 +148,8 @@
  * not found on the roster for 28 days is deleted, and one whose id went is looked up by name again; and notes, each
  * request's notice in the officers' channel with the webhook that posted it, which goes when the player deletes their
  * data or links an account, or at the daily check once their member document is gone or the feature is off; a webhook
- * stays while a notice needs it),
+ * stays while a notice needs it), bot/ev-<Discord id> (only the bot: an officer's unsaved /bisbound-event preview,
+ * until added, saved or cancelled, or at a daily round (04:45 UTC) once it's an hour old: about a day at most),
  * dposts/{eid} (the post of each event) and dlinks/{Discord id} (whose
  * BiSbound account: { uid, name, dname, claims, seen }; a Discord-only player's: { uid: discord-<id>, kind: discord,
  * name, dname, last (the character and spec they last signed up with) }), and
@@ -290,7 +298,8 @@ export default {
   // The Cron Trigger: once a day (a trigger at a set hour, or the 04:00 UTC run of one every 15 minutes) delete
   // Battle.net data past its expiry; at 04:15 and 16:15 UTC start the guide check on GitHub, and at half past every hour
   // the roster refresh; every 15 minutes the Discord bot's round, and at 04:45 UTC with it the Discord-only players'
-  // roster check (a round that starts nothing on GitHub). A failed run throws, so it shows as an error under the worker's past cron events (and in its logs).
+  // roster check and the clean-up of old /bisbound-event drafts (a round that starts nothing on GitHub). A failed run
+  // throws, so it shows as an error under the worker's past cron events (and in its logs).
   async scheduled(event, env) {
     const at = new Date(event.scheduledTime || Date.now());
     const daily = /^\d+$/.test(String(event.cron || '').trim().split(/\s+/)[1] || '');
@@ -328,7 +337,11 @@ export default {
             if (r.error) errors.push(`discord-only check: ${r.error}`);
           } catch (e) { used = (e && e.used) || CHECK_MAX; errors.push(`discord-only check failed: ${noIds((e && e.message) || e)}`); }
         }
-        const r = await syncAll(env, { ...c, left: 42 - github - used });
+        if (check && 42 - github - used > 4) { // the officers' /bisbound-event drafts over an hour old (no room: tomorrow)
+          used += 2;
+          try { const n = await dropOldDrafts(c, Date.now()); if (n) console.log(`discord: ${n} old event drafts deleted`); } catch (e) { errors.push(`event drafts: ${noIds((e && e.message) || e)}`); }
+        }
+        const r = await syncAll(env, { ...c, left: Math.max(1, 42 - github - used) }); // (at least 1: none would mean syncAll's own 30)
         if (r.posted || r.synced || r.reminded || r.more) console.log('discord', JSON.stringify(r));
       } catch (e) { errors.push(`discord: ${String((e && e.message) || e)}`); }
     }
@@ -848,7 +861,7 @@ const POST_AHEAD = 14 * DAY;       // events are posted this long before they st
 const COST = { sync: 4, r1: 8, r2: 6 };
 const TZ = 'Europe/Paris';         // the guild's days (absences are whole days), EU server time
 const APPROVED = ['member', 'officer', 'owner', 'webmaster'];
-const CMD_ME = 'bisbound', CMD_SETUP = 'bisbound-setup';
+const CMD_ME = 'bisbound', CMD_SETUP = 'bisbound-setup', CMD_EVENT = 'bisbound-event';
 // keep these the same as in app.js
 const SU_STATUS = { yes: 'Coming', late: 'Late', maybe: 'Tentative', bench: 'Bench', no: 'Absent' };
 const SU_IN = ['yes', 'late'];
@@ -934,8 +947,21 @@ async function firestore(env, uid, claims) {
   const root = `projects/${encodeURIComponent(signer.project)}/databases/(default)/documents`;
   const base = `https://firestore.googleapis.com/v1/${root}`;
   const headers = { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' };
-  const doc = d => ({ id: d.name.slice(d.name.lastIndexOf('/') + 1), ...fromFields(d.fields) });
-  const fail = async (what, r) => { const e = new Error(`${what}: ${r.status} ${(await r.text()).slice(0, 200)}`); e.status = r.status; throw e; };
+  // (ut: when it last changed, Firestore's updateTime, for a commit's precondition; spreads and JSON leave it out)
+  const doc = d => Object.defineProperty({ id: d.name.slice(d.name.lastIndexOf('/') + 1), ...fromFields(d.fields) }, 'ut', { value: d.updateTime || null });
+  // e.status: the HTTP status; e.code: Firestore's (ALREADY_EXISTS, FAILED_PRECONDITION, NOT_FOUND, PERMISSION_DENIED…)
+  const fail = async (what, r) => {
+    const text = await r.text();
+    let code = null;
+    try { code = JSON.parse(text).error.status || null; } catch { /* not Firestore's JSON */ }
+    const e = new Error(`${what}: ${r.status} ${text.slice(0, 200)}`);
+    e.status = r.status;
+    e.code = (typeof code === 'string' && code) || { 403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 409: 'ALREADY_EXISTS' }[r.status] || null;
+    throw e;
+  };
+  // a write's precondition: ut (only if it hasn't changed since), or exists (true: only if it's there; false: only if not)
+  const pre = w => (w.ut ? { currentDocument: { updateTime: w.ut } } : w.exists === true ? { currentDocument: { exists: true } }
+    : w.exists === false ? { currentDocument: { exists: false } } : {});
   const call = (url, init) => fetch(url, { headers, ...init });
   return {
     async get(path) {
@@ -968,17 +994,20 @@ async function firestore(env, uid, claims) {
       const r = await call(`${base}/${path}${q}`, { method: 'PATCH', body: JSON.stringify({ fields: toFields(data) }) });
       if (!r.ok) await fail(`set ${path}`, r);
     },
-    // several writes in one request, all or none: { del: path }, or { path, data, mask?, exists? } (exists: only if
-    // the document is there)
+    // several writes in one request, all or none: { del: path, ut? }, or { path, data, mask?, exists?, ut? } (exists
+    // true: only if the document is there, false: only if it isn't; ut: only if it's unchanged since it was read).
+    // → each write's new updateTime (null for a delete)
     async commit(writes) {
-      if (!writes.length) return;
-      const body = { writes: writes.map(w => (w.del ? { delete: `${root}/${w.del}` } : {
+      if (!writes.length) return [];
+      const body = { writes: writes.map(w => (w.del ? { delete: `${root}/${w.del}`, ...pre(w) } : {
         update: { name: `${root}/${w.path}`, fields: toFields(w.data) },
         ...(w.mask ? { updateMask: { fieldPaths: w.mask } } : {}),
-        ...(w.exists ? { currentDocument: { exists: true } } : {}),
+        ...pre(w),
       })) };
       const r = await call(`${base}:commit`, { method: 'POST', body: JSON.stringify(body) });
       if (!r.ok) await fail('commit', r);
+      const out = await r.json().catch(() => ({}));
+      return writes.map((w, k) => (!w.del && out && Array.isArray(out.writeResults) && out.writeResults[k] && out.writeResults[k].updateTime) || null);
     },
     // only if it isn't there yet: false when it is
     async create(parent, coll, id, data) {
@@ -996,11 +1025,14 @@ async function firestore(env, uid, claims) {
 
 // The bot's view: its Firestore, the site's guild, its settings and webhook (and any other documents asked for).
 let siteGid = null;
-async function botCtx(env, more = []) {
+async function botDb(env) { // (only its Firestore and the site's guild)
   const bot = await firestore(env, BOT_UID, { discord: true });
   if (!siteGid) { const c = await bot.get('site/config'); siteGid = c && c.gid; }
   if (!siteGid) throw new Error('site/config has no gid: open BiSbound as the webmaster first');
-  const g = `guilds/${siteGid}`;
+  return { bot, g: `guilds/${siteGid}` };
+}
+async function botCtx(env, more = []) {
+  const { bot, g } = await botDb(env);
   const [cfg, hook, rhook, ...rest] = await bot.getAll([`${g}/bot/config`, `${g}/bot/hook`, `${g}/bot/rhook`, ...more.map(p => `${g}/${p}`)]);
   return { bot, g, cfg: cfg || {}, hook, rhook, more: rest };
 }
@@ -1013,8 +1045,10 @@ const WEBMASTER = 'bnet-131962126'; // firestore.rules isWebmaster()
 const raiderLink = (l, m) => !!l && (isDiscordUid(l.uid) ? !!m && m.status === 'member' && m.raid === true && m.until > Date.now()
   : l.uid === WEBMASTER || (l.claims && (l.claims.raid === true || ['owner', 'officer'].includes(l.claims.bis))));
 
-// Discord's API. A webhook's own address needs no bot token. Asked to slow down, it waits once.
-async function dapi(env, method, path, body, bot = true) {
+// Discord's API. A webhook's own address needs no bot token. Asked to slow down, it waits once. run: a budget that
+// counts it (2: the call and the one retry).
+async function dapi(env, method, path, body, bot = true, run = null) {
+  if (run) run.left -= 2;
   for (let n = 0; ; n++) {
     const r = await fetch(DISCORD_API + path, {
       method,
@@ -1072,15 +1106,34 @@ async function interaction(req, env, ctx) {
   try { i = JSON.parse(body); } catch { return new Response(null, { status: 400 }); }
   if (i.type === 1) return dreply({ type: 1 }); // Discord checking the address
   const user = (i.member && i.member.user) || i.user || {};
+  // suggestions while typing a command's option: only choices, at once (Discord takes no other answer)
+  if (i.type === 4) {
+    const choices = i.data && i.data.name === CMD_EVENT ? await eventChoices(env, i, user) : [];
+    return dreply({ type: 8, data: { choices } });
+  }
   if (i.type === 2 && i.data) {
     if (i.data.name === CMD_SETUP) return later(env, ctx, i, () => setupCommand(env, i, user));
     if (i.data.name === CMD_ME) return later(env, ctx, i, () => meCommand(env, user));
+    if (i.data.name === CMD_EVENT) return later(env, ctx, i, () => eventCommand(env, i, user));
   }
   // the "Sign up without BiSbound" form, sent
   if (i.type === 5 && i.data && i.data.custom_id === 'dm') return later(env, ctx, i, () => requestDiscord(env, i, user));
+  // /bisbound-event's Change form, sent: the preview it came from changes
+  const cm = i.type === 5 && i.data && /^ev:cm:([a-z0-9]{12})$/.exec(String(i.data.custom_id || ''));
+  if (cm) return later(env, ctx, i, () => changeSent(env, i, user, cm[1]), true);
   if (i.type === 3 && i.data) {
     const id = String(i.data.custom_id || '');
     if (id === 'dq') return dreply(DQ_MODAL); // the form, at once
+    // /bisbound-event's buttons, on its private previews and answers
+    if (id.startsWith('ev:')) {
+      const p = /^ev:(ok|ch|no):([a-z0-9]{12})$/.exec(id), fx = /^ev:fx:([\w-]{1,60})$/.exec(id), dx = /^ev:dx:([\w-]{1,60}):([0-9a-z]{1,12})$/.exec(id);
+      if (p && p[1] === 'ok') return later(env, ctx, i, () => okClicked(env, i, user, p[2]), true);
+      if (p && p[1] === 'ch') return dreply(changeModal(i, p[2])); // the form, at once
+      if (p && p[1] === 'no') return later(env, ctx, i, () => previewCancelled(env, user, p[2]), true);
+      if (fx) return later(env, ctx, i, () => finishClicked(env, i, user, fx[1]), true);
+      if (dx) return later(env, ctx, i, () => cancelEvent(env, i, user, dx[1], dx[2]), true);
+      if (id === 'ev:dk') return dreply({ type: 7, data: { content: 'Kept: nothing changed.', embeds: [], components: [] } });
+    }
     // Let in / Decline on the officers' notice: the answer only the officer sees; the notice changes when it acted
     const v = /^v([ax]):(\d{5,25})$/.exec(id);
     if (v) return later(env, ctx, i, () => officerAct(env, i, user, v[2], v[1] === 'a'));
@@ -1101,17 +1154,23 @@ async function interaction(req, env, ctx) {
 }
 const dreply = x => new Response(JSON.stringify(x), { headers: { 'Content-Type': 'application/json' } });
 // Answer within Discord's 3 seconds ("thinking…", only they see it), then do the work and put the answer in its place.
+// The work may return null (no answer: a double click's twin, which the other click answers), or { followup: true, … }
+// for a new message only they see, below (so a preview or an answer they still need stays as it is).
 function later(env, ctx, i, work, update = false) {
   ctx.waitUntil((async () => {
     let out;
     try { out = await work(); } catch (e) {
-      console.log('discord:', String((e && e.stack) || e));
+      console.log('discord:', noIds((e && e.stack) || e));
       out = { content: 'Something went wrong on BiSbound\'s side. Try again in a minute, or use the site.', components: [siteRow()] };
     }
-    if (typeof out.content === 'string' && out.content.length > 2000) out = { ...out, content: `${out.content.slice(0, 1999)}…` }; // Discord's limit
-    const r = await dapi(env, 'PATCH', `/webhooks/${env.DISCORD_APP_ID}/${i.token}/messages/@original`,
-      { content: '', embeds: [], components: [], allowed_mentions: { parse: [] }, ...out }, false);
-    if (!r.ok) console.log('discord answer:', r.status, (await r.text()).slice(0, 300));
+    if (out === null) return;
+    const { followup, ...msg } = out;
+    if (typeof msg.content === 'string' && msg.content.length > 2000) msg.content = `${msg.content.slice(0, 1999)}…`; // Discord's limit
+    const r = followup
+      ? await dapi(env, 'POST', `/webhooks/${env.DISCORD_APP_ID}/${i.token}`, { content: '', components: [], allowed_mentions: { parse: [] }, ...msg, flags: 64 }, false)
+      : await dapi(env, 'PATCH', `/webhooks/${env.DISCORD_APP_ID}/${i.token}/messages/@original`,
+        { content: '', embeds: [], components: [], allowed_mentions: { parse: [] }, ...msg }, false);
+    if (!r.ok) console.log('discord answer:', r.status, noIds((await r.text()).slice(0, 300)));
   })());
   return dreply(update ? { type: 6 } : { type: 5, data: { flags: 64 } });
 }
@@ -1530,6 +1589,14 @@ const DQ_MODAL = { type: 9, data: { custom_id: 'dm', title: 'Sign up without BiS
   { type: 1, components: [{ type: 4, custom_id: 'main', label: 'Your character (first and last name)', style: 1, min_length: 3, max_length: 40, required: true, placeholder: 'Your character in the guild, as in the game: First Last' }] },
   { type: 1, components: [{ type: 4, custom_id: 'alts', label: 'Other characters you raid with', style: 1, max_length: 120, required: false, placeholder: 'First Last, First Last' }] },
 ] } };
+// What a form sent: { custom_id: value }, from Labels (type 18) and from the older action rows alike.
+function modalVals(i) {
+  const vals = {};
+  for (const row of (i.data && i.data.components) || []) {
+    for (const x of (row && (row.components || (row.component ? [row.component] : []))) || []) if (x && x.custom_id) vals[x.custom_id] = String(x.value || '');
+  }
+  return vals;
+}
 // The request: their characters in the guild on Battle.net, a pending member document, and a notice in the officers'
 // channel with Let in / Decline. Characters not in the guild aren't kept.
 async function requestDiscord(env, i, user) {
@@ -1546,10 +1613,7 @@ async function requestDiscord(env, i, user) {
     if (!link && m.via === 'discord' && m.status !== 'blocked') await bot.set(`${g}/dlinks/${did}`, { uid, kind: 'discord', name: m.name, dname: nameOf(user), at: now });
     return { content: m.status === 'pending' ? 'You asked already: an officer lets you in.' : m.status === 'member' ? 'You\'re in already: the buttons work for you.' : 'An officer hasn\'t let you in.' };
   }
-  const vals = {};
-  for (const row of (i.data && i.data.components) || []) {
-    for (const x of (row && (row.components || (row.component ? [row.component] : []))) || []) if (x && x.custom_id) vals[x.custom_id] = String(x.value || '');
-  }
+  const vals = modalVals(i);
   const { ok: names, bad } = namesOf([vals.main, ...String(vals.alts || '').split(/[,;\n]+/)]);
   const badLine = bad.length ? `\nNot a first and last name: ${bad.map(b => `"${md(b)}"`).join(', ')}.` : '';
   if (!names.length) return { content: `Give your character's first and last name, as in the game.${badLine}` };
@@ -2003,6 +2067,928 @@ async function forgetBotData(env, c, did, donly, ohook) {
   if (mask.length) await c.bot.set(`${c.g}/bot/donly`, d.data, { mask });
 }
 
+// ── Events from Discord ──
+// /bisbound-event create, edit and delete: officers, the guild leader and the webmaster plan the calendar from Discord.
+// The rank is checked as for Let in (discordOfficer). Each change shows first in a private preview (its draft is the
+// bot's, below); the event and what goes with it are then written as the officer, so firestore.rules check it as on
+// the site, and the bot posts or updates the post itself (only it writes dposts). Dates and times are EU realm time
+// (Europe/Paris). A run counts its requests in run.left (from EV_RUN, under Cloudflare's 50; a Discord call counts 2,
+// as dapi may ask again once) and leaves what's optional (posts, fixes) for later when they run out.
+// keep these the same as data.js: RAIDS (name and size), DUNGEONS (the INSTANCES of kind dungeon)
+const RAIDS = [{ name: 'Hyjal Summit', size: 20 }, { name: 'Barrow Deeps', size: 10 }, { name: "Onyxia's Lair", size: 40 }];
+const DUNGEONS = ['Lower Blackrock Spire', 'Upper Blackrock Spire', 'Blackrock Depths', 'Stratholme', 'Scholomance', 'Dire Maul North', 'Dire Maul East', 'Dire Maul West', 'Dire Maul', 'Blackmaw Hold', "The Shaper's Terrace"];
+// keep these the same as app.js (renderEventForm's lists, CLOSE_OPTS, closeLabel, clampInt, srOf, hrOf, normRaid, raidOf)
+const DURS = [60, 90, 120, 150, 180, 210, 240, 300, 360];
+const SIZES = [0, 5, 10, 20, 25, 40];
+const CLOSE_OPTS = [0, 1, 2, 4, 12, 24, 48];
+const REPEATS = [1, 2, 3, 4, 6, 8, 12];
+const closeLabel = h => (!h ? 'at the start' : h < 24 ? `${h} hour${h > 1 ? 's' : ''} before` : `${h / 24} day${h > 24 ? 's' : ''} before`);
+const clampInt = (v, lo, hi) => Math.min(hi, Math.max(lo, parseInt(v, 10) || 0));
+const srOf = e => (Number.isInteger(e.sr) ? e.sr : e.type === 'raid' ? 2 : 0);
+const hrOf = e => (Array.isArray(e.hr) ? e.hr.filter(Number.isInteger) : []);
+const normRaid = s => String(s || '').toLowerCase().replace(/[‘’]/g, "'").replace(/\bthe\s+/g, '').replace(/\s+/g, ' ').trim();
+const raidOf = e => RAIDS.find(r => normRaid(e.title).includes(normRaid(r.name))) || null; // (its Soft reserve tab's loot)
+const raidNamed = title => RAIDS.find(r => r.name.toLowerCase() === String(title).trim().toLowerCase()) || null; // (fills in the size)
+const DRAFT_MS = 36e5;   // a preview works this long (Change renews it)
+const EV_RUN = 40;       // the requests one /bisbound-event run may make
+const EV_KEYS = ['title', 'type', 'start', 'dur', 'notes', 'signup', 'size', 'tanks', 'healers', 'close', 'sr', 'raiders'];
+const upFirst = t => t.charAt(0).toUpperCase() + t.slice(1);
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const chan = hook => `<#${hook.channel}>`;
+const didOf = user => (/^\d{5,25}$/.test(String((user && user.id) || '')) ? String(user.id) : null);
+const NO_DID = { content: 'BiSbound doesn\'t know this Discord account.' };
+const NO_OFFICER = { content: 'BiSbound didn\'t take you as an officer: sign in on BiSbound again, then try again.' };
+const STALE = { followup: true, content: 'This preview was used, or replaced by a newer one. Run /bisbound-event again.' };
+const openButton = eid => ({ type: 2, style: 5, label: 'Open on BiSbound', url: evUrl(eid) });
+
+// The command, for register(). Its choices are the event form's. Manage Events only hides it from the others in
+// Discord's list (admins can show it to an officer role under Server Settings → Integrations): BiSbound checks the rank.
+function eventCmd() {
+  const durName = m => (m === 60 ? '1 hour' : `${m % 60 ? (m / 60).toFixed(1) : m / 60} hours`);
+  const choices = {
+    type: Object.entries(EV_TYPES).map(([value, [name]]) => ({ name, value })),
+    length: DURS.map(value => ({ name: durName(value), value })),
+    repeat: REPEATS.map(value => ({ name: value === 1 ? 'Just once' : `Weekly, ${value} times`, value })),
+    size: SIZES.map(value => ({ name: value ? `${value} players` : 'No limit', value })),
+    close: CLOSE_OPTS.map(value => ({ name: upFirst(closeLabel(value)), value })),
+    sr: [0, 1, 2, 3].map(value => ({ name: value ? `${value} per player` : 'Off', value })),
+  };
+  // [name, option type, limits, create's description, edit's (none: not in edit)]
+  const fields = [
+    ['title', 3, { min_length: 1, max_length: 60, autocomplete: true }, 'Its name, e.g. Onyxia\'s Lair (a raid\'s name also sets the group size)', 'New name, e.g. Onyxia\'s Lair'],
+    ['date', 3, { max_length: 30, autocomplete: true }, 'The day, EU realm time (Paris): 2026-12-23, 23/12, fri or tomorrow', 'New day, EU realm time (Paris): 2026-12-23, 23/12 or fri'],
+    ['time', 3, { max_length: 10, autocomplete: true }, 'Start, EU realm time (Paris), e.g. 20:00 (the default)', 'New start, EU realm time (Paris), e.g. 21:00'],
+    ['type', 3, { choices: choices.type }, 'Default: Raid', 'What kind of event'],
+    ['length', 4, { choices: choices.length }, 'How long (default 3 hours)', 'How long'],
+    ['repeat', 4, { choices: choices.repeat }, 'Weekly, same day and time (default just once)', null],
+    ['notes', 3, { max_length: 1000 }, 'Where to meet, what to bring, loot rules (Change on the preview: more lines)', 'Where to meet, what to bring, loot rules'],
+    ['signups', 5, {}, 'Members sign up for it (default True)', 'Members sign up for it'],
+    ['raiders', 5, {}, 'Raiders only: only Raiders and officers see it and sign up (default False)', 'Raiders only: only Raiders and officers see it and sign up'],
+    ['size', 4, { choices: choices.size }, 'Group size (default: the raid\'s size, else no limit)', 'Group size'],
+    ['close', 4, { choices: choices.close }, 'When sign-ups close (default at the start)', 'When sign-ups close'],
+    ['tanks', 4, { min_value: 0, max_value: 20 }, 'Tank spots (default 0: no limit)', 'Tank spots, 0 for no limit'],
+    ['healers', 4, { min_value: 0, max_value: 20 }, 'Healer spots (default 0: no limit)', 'Healer spots, 0 for no limit'],
+    ['soft-reserves', 4, { choices: choices.sr }, 'Soft reserves per player (default 2)', 'Soft reserves per player'],
+  ];
+  const event = { type: 3, name: 'event', description: 'The event: type part of its name or date', required: true, max_length: 100, autocomplete: true };
+  return {
+    name: CMD_EVENT, type: 1, contexts: [0], integration_types: [0],
+    description: 'Officers: add, change or cancel events on the BiSbound calendar',
+    default_member_permissions: '8589934592', // Manage Events (1 << 33). It only hides the command; BiSbound checks the rank.
+    options: [
+      { type: 1, name: 'create', description: 'Add an event: you see a private preview first',
+        options: fields.map(([name, type, limits, description], k) => ({ type, name, description, ...(k < 2 ? { required: true } : {}), ...limits })) },
+      { type: 1, name: 'edit', description: 'Change an event: you see a private preview first. What you leave out stays.',
+        options: [event, ...fields.filter(f => f[4]).map(([name, type, limits, , desc]) => ({ type, name, description: `${desc} (leave out: unchanged)`, ...limits }))] },
+      { type: 1, name: 'delete', description: 'Cancel an event, with its sign-ups, soft reserves and raid groups (asks first)', options: [event] },
+    ],
+  };
+}
+
+// ── realm time ──
+const PARIS = new Intl.DateTimeFormat('en-US', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' });
+const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const pad2 = n => String(n).padStart(2, '0');
+const ymdOf = p => `${p.y}-${pad2(p.mo)}-${pad2(p.d)}`;
+const hmOf = p => `${pad2(p.h)}:${pad2(p.mi)}`;
+const weekdayOf = (y, mo, d) => new Date(Date.UTC(y, mo - 1, d)).getUTCDay();
+const dayAfter = (p, n) => { const x = new Date(Date.UTC(p.y, p.mo - 1, p.d + n)); return { y: x.getUTCFullYear(), mo: x.getUTCMonth() + 1, d: x.getUTCDate() }; };
+// 'Wed 23 Dec 2026' (without the year: 'Wed 23 Dec')
+const dayName = (p, year = true) => `${upFirst(WEEKDAYS[weekdayOf(p.y, p.mo, p.d)].slice(0, 3))} ${p.d} ${upFirst(MONTHS[p.mo - 1].slice(0, 3))}${year ? ` ${p.y}` : ''}`;
+// A moment in realm time: { y, mo, d, h, mi }
+function parisParts(ms) {
+  const p = Object.fromEntries(PARIS.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+  return { y: Number(p.year), mo: Number(p.month), d: Number(p.day), h: Number(p.hour) % 24, mi: Number(p.minute) };
+}
+// Realm time to a moment: the wall clock less realm time's offset from UTC, worked out twice (the second time at the
+// first guess, which gets summer time right), then checked back. null for a time that doesn't exist (the hour the
+// clocks skip in March); of the hour that comes twice in October, the second (winter time).
+function parisMs(y, mo, d, h, mi) {
+  const off = t => { const p = parisParts(t); return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi) - Math.floor(t / 6e4) * 6e4; };
+  const wall = Date.UTC(y, mo - 1, d, h, mi);
+  let t = wall - off(wall);
+  t = wall - off(t);
+  const p = parisParts(t);
+  return p.y === y && p.mo === mo && p.d === d && p.h === h && p.mi === mi ? t : null;
+}
+const gapText = (p, t) => `${hmOf(t)} doesn't exist on ${dayName(p).slice(4)} in realm time (the clocks go forward).`;
+// A typed day: { y, mo, d }, { bad: why } (its weekday is another), or null. 2026-12-23; 23/12, 23-12 or 23.12 (the day
+// first), also with /26 or /2026; 23 Dec, Dec 23rd, Wed 23 December 2026; today, tonight, tomorrow; a weekday (fri,
+// this friday, next friday: the first one from today on; next friday on a Friday: a week on). Without a year: this
+// year's, or next year's once it's past.
+function parseDate(raw, now = Date.now()) {
+  const s = String(raw == null ? '' : raw).toLowerCase().replace(/,/g, ' ').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!s) return null;
+  const t = parisParts(now);
+  const dated = (y, mo, d) => { const x = new Date(Date.UTC(y, mo - 1, d)); return y >= 2000 && y <= 2100 && x.getUTCMonth() === mo - 1 && x.getUTCDate() === d ? { y, mo, d } : null; };
+  const noYear = (mo, d) => dated(mo < t.mo || (mo === t.mo && d < t.d) ? t.y + 1 : t.y, mo, d);
+  const wdOf = w => (w.length >= 3 ? WEEKDAYS.findIndex(x => x.startsWith(w)) : -1);
+  const monOf = w => (w.length >= 3 ? MONTHS.findIndex(x => x.startsWith(w)) : -1);
+  const num = w => { const x = /^(\d{1,2})(?:st|nd|rd|th)?$/.exec(w); return x ? Number(x[1]) : null; };
+  const plain = str => {
+    let m;
+    if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(str))) return dated(Number(m[1]), Number(m[2]), Number(m[3]));
+    if ((m = /^(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2}|\d{4}))?$/.exec(str))) {
+      return m[3] ? dated(m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]), Number(m[2]), Number(m[1])) : noYear(Number(m[2]), Number(m[1]));
+    }
+    const w = str.split(' ').filter(x => x !== 'of' && x !== 'the');
+    if (w.length < 2 || w.length > 3) return null;
+    let d = null, mo = -1;
+    if (num(w[0]) !== null && monOf(w[1]) >= 0) { d = num(w[0]); mo = monOf(w[1]) + 1; }
+    else if (monOf(w[0]) >= 0 && num(w[1]) !== null) { mo = monOf(w[0]) + 1; d = num(w[1]); }
+    if (d === null) return null;
+    if (w.length === 3) return /^\d{4}$/.test(w[2]) ? dated(Number(w[2]), mo, d) : null;
+    return noYear(mo, d);
+  };
+  if (s === 'today' || s === 'tonight') return dayAfter(t, 0);
+  if (s === 'tomorrow') return dayAfter(t, 1);
+  const words = s.split(' ');
+  const alone = words.filter(w => w !== 'next' && w !== 'this');
+  if (alone.length === 1 && wdOf(alone[0]) >= 0) {
+    const diff = (wdOf(alone[0]) - weekdayOf(t.y, t.mo, t.d) + 7) % 7;
+    return dayAfter(t, diff || (words.includes('next') ? 7 : 0));
+  }
+  // a weekday, then the date: they must agree
+  if (words.length > 1 && wdOf(words[0]) >= 0) {
+    const p = plain(words.slice(1).join(' '));
+    if (!p) return null;
+    const wd = weekdayOf(p.y, p.mo, p.d);
+    return wd === wdOf(words[0]) ? p : { bad: `${dayName(p).slice(4)} is a ${upFirst(WEEKDAYS[wd])}.` };
+  }
+  return plain(s);
+}
+// A typed time: { h, mi }, or null. 20:00, 20.30, 20h30, 20h, 2030, 20, 8pm, 8:30 pm, noon, midnight.
+function parseTime(raw) {
+  const s = String(raw == null ? '' : raw).toLowerCase().replace(/\s+/g, '').replace(/([ap])\.?m\.?$/, '$1m');
+  if (s === 'noon') return { h: 12, mi: 0 };
+  if (s === 'midnight') return { h: 0, mi: 0 };
+  const m = /^(\d{1,2})(?:[:.h](\d{2}))?h?(am|pm)?$/.exec(s) || /^(\d{1,2})(\d{2})(am|pm)?$/.exec(s);
+  if (!m) return null;
+  let h = Number(m[1]);
+  const mi = m[2] ? Number(m[2]) : 0;
+  if (mi > 59) return null;
+  if (m[3]) { if (h < 1 || h > 12) return null; h = (h % 12) + (m[3] === 'pm' ? 12 : 0); } else if (h > 23) return null;
+  return { h, mi };
+}
+// Each week's start of a weekly series: the same realm time each week, also across summer time (as the site's
+// new Date(y, mo - 1, d + 7k, h, mi) does in the officer's own time). { starts }, or { bad } for a week whose time
+// doesn't exist.
+function weekStarts(start, n) {
+  const p = parisParts(start), starts = [start];
+  for (let k = 1; k < n; k++) {
+    const day = dayAfter(p, 7 * k), t = parisMs(day.y, day.mo, day.d, p.h, p.mi);
+    if (t === null) return { bad: gapText(day, p) };
+    starts.push(t);
+  }
+  return { starts };
+}
+const dateBad = s => `Couldn't read the date "${md(clip(String(s == null ? '' : s), 40))}": try 2026-12-23, 23/12 or fri.`;
+const timeBad = s => `Couldn't read the time "${md(clip(String(s == null ? '' : s), 20))}": try 20:00, 20.30 or 8pm.`;
+
+// ── the event ──
+// An event as the site's form shows it (and saves it): its fields, each within the form's limits.
+function evNorm(e) {
+  const sr = srOf(e);
+  return {
+    title: String(e.title || '').trim().slice(0, 60), type: EV_TYPES[e.type] ? e.type : 'other', start: Number(e.start) || 0,
+    dur: clampInt(e.dur, 15, 1440) || 180, notes: String(e.notes || '').trim().slice(0, 1000), signup: !!e.signup,
+    size: clampInt(e.size, 0, 100), tanks: clampInt(e.tanks, 0, 20), healers: clampInt(e.healers, 0, 20),
+    close: CLOSE_OPTS.includes(Number(e.close)) ? Number(e.close) : 0, sr: [0, 1, 2, 3].includes(sr) ? sr : 0, raiders: e.raiders === true,
+  };
+}
+// The event the options describe: a new one with the site's defaults (create: a raid at 20:00 for 3 hours, sign-ups on,
+// 2 soft reserves), or old with the options given on top (edit, and a preview's Change). A raid's name fills in its size
+// when none is given (old: only while its size is no limit, or was filled in that way: auto), as the site's form does.
+// weeks: how many weeks (create: the repeat option). { ev, n, auto, bad: [what couldn't be read] }.
+function evFrom(o, old, { now = Date.now(), auto = false, weeks = 1 } = {}) {
+  const bad = [];
+  const ev = old ? { ...old } : { title: '', type: 'raid', start: 0, dur: 180, notes: '', signup: true, size: 0, tanks: 0, healers: 0, close: 0, sr: 2, raiders: false };
+  if (o.title !== undefined || !old) {
+    const t = String(o.title == null ? '' : o.title).trim().slice(0, 60);
+    if (!t) bad.push('The title can\'t be empty.');
+    else {
+      if (o.size === undefined && t !== ev.title && (!old || old.size === 0 || auto)) { const r = raidNamed(t); if (r) { ev.size = r.size; auto = true; } }
+      ev.title = t;
+    }
+  }
+  if (o.type !== undefined && EV_TYPES[o.type]) ev.type = o.type;
+  if (o.length !== undefined) ev.dur = clampInt(o.length, 15, 1440);
+  if (o.notes !== undefined) ev.notes = String(o.notes == null ? '' : o.notes).trim().slice(0, 1000);
+  if (typeof o.signups === 'boolean') ev.signup = o.signups;
+  if (typeof o.raiders === 'boolean') ev.raiders = o.raiders;
+  if (o.size !== undefined) { ev.size = clampInt(o.size, 0, 100); auto = false; }
+  if (o.close !== undefined) ev.close = CLOSE_OPTS.includes(o.close) ? o.close : 0;
+  for (const [k, label] of [['tanks', 'Tank spots'], ['healers', 'Healer spots']]) {
+    if (o[k] === undefined) continue;
+    if (Number.isInteger(o[k]) && o[k] >= 0 && o[k] <= 20) ev[k] = o[k]; else bad.push(`${label}: a whole number from 0 to 20.`);
+  }
+  if (o['soft-reserves'] !== undefined) ev.sr = [0, 1, 2, 3].includes(o['soft-reserves']) ? o['soft-reserves'] : 0;
+  // the start: the day and the time given, the rest as it was (a new event: 20:00)
+  const was = old ? parisParts(old.start) : null;
+  let day = was, hm = was || { h: 20, mi: 0 };
+  if (o.date !== undefined || !old) {
+    const p = parseDate(o.date, now);
+    if (!p) bad.push(dateBad(o.date)); else if (p.bad) bad.push(p.bad); else day = p;
+  }
+  if (o.time !== undefined) { const p = parseTime(o.time); if (!p) bad.push(timeBad(o.time)); else hm = p; }
+  const n = old ? weeks : REPEATS.includes(o.repeat) ? o.repeat : clampInt(o.repeat, 1, 12) || 1;
+  if (!bad.length && (o.date !== undefined || o.time !== undefined || !old)) {
+    // (unchanged: the same moment, also in October's hour that comes twice)
+    if (old && day.y === was.y && day.mo === was.mo && day.d === was.d && hm.h === was.h && hm.mi === was.mi) ev.start = old.start;
+    else {
+      const t = parisMs(day.y, day.mo, day.d, hm.h, hm.mi);
+      if (t === null) bad.push(gapText(day, hm)); else ev.start = t;
+    }
+  }
+  if (!bad.length && n > 1) { const w = weekStarts(ev.start, n); if (w.bad) bad.push(w.bad); }
+  return { ev, n, auto, bad };
+}
+
+// ── who ──
+// Is this Discord account an officer's, the guild leader's or the webmaster's? As for Let in: a link to a BiSbound
+// account (not a Discord-only one) whose last sign-in on the site is at most 14 days old and gives that rank (its
+// claims), in the guild's Discord server; and (om: their member document, which the bot reads) the same rank on
+// BiSbound, as the rules' rankGives compares them. Without om only the link is checked. null when it passes, else why
+// not: setup, server, link, rank, stale or changed.
+function officerWhy(env, cfg, i, ol, om) {
+  if (!cfg.server) return 'setup';
+  if (i.guild_id !== cfg.server) return 'server';
+  if (!ol) return 'link';
+  if (!String(ol.uid || '').startsWith('bnet-')) return 'rank';
+  if (!(Date.now() - (Number(ol.seen) || 0) <= LINK_MS)) return 'stale';
+  const web = ol.uid === WEBMASTER, cl = ol.claims || {};
+  if (!web && !(cl.guild === guildName(env) && ['officer', 'owner'].includes(cl.bis))) return 'rank';
+  if (om === undefined) return null;
+  if (!om || !['officer', 'owner', 'webmaster'].includes(om.status) || om.status !== (web ? 'webmaster' : cl.bis)) return 'changed';
+  return null;
+}
+// The officer behind this interaction: { officer: { uid, claims, name } } or { answer } (om: their member document,
+// read here when not given). Everything they change is then written as them (officerDb), so the rules check it again.
+async function discordOfficer(env, c, i, user, ol, om) {
+  let why = officerWhy(env, c.cfg, i, ol);
+  if (!why) {
+    if (om === undefined) om = await c.bot.get(`${c.g}/members/${ol.uid}`);
+    why = officerWhy(env, c.cfg, i, ol, om);
+  }
+  if (!why) return { officer: { uid: ol.uid, claims: ol.claims || {}, name: om.name } };
+  if (why === 'link') return { answer: await linkAnswer(env, user, 'Link your Discord account to BiSbound first (this is for officers).', null) };
+  return { answer: {
+    setup: { content: 'Set up the bot first: /bisbound-setup.' },
+    server: { content: 'Use this in the guild\'s Discord server.' },
+    rank: { content: 'Only officers, the guild leader and the webmaster can do this.' },
+    stale: { content: 'Your last sign-in on BiSbound is more than 14 days ago. Open BiSbound and sign in, then try again.', components: [siteRow()] },
+    changed: { content: 'Your rank on BiSbound changed: sign in there again, then try again.' },
+  }[why] };
+}
+// A Firestore client that counts its requests in run.left
+const counted = (fs, run) => Object.fromEntries(Object.entries(fs).map(([k, f]) => [k, (...a) => { run.left--; return f(...a); }]));
+// The bot's view for /bisbound-event: botCtx with the caller's link (ol) and these documents (more), counted in run
+async function evCtx(env, did, more, run) {
+  const c = await botCtx(env, [`dlinks/${did}`, ...more]);
+  run.left -= 3; // (cold: the bot's sign-in, site/config and the batch)
+  return { ...c, bot: counted(c.bot, run), run, ol: c.more[0], more: c.more.slice(1) };
+}
+// Firestore as the officer (a sign-in of its own, kept for the hour), counted in run
+async function officerDb(env, officer, run) { run.left--; return counted(await firestore(env, officer.uid, officer.claims), run); }
+
+// ── drafts ──
+// An officer's preview, guilds/{gid}/bot/ev-<Discord id>: only the bot reads and writes it. One per Discord account: a
+// new preview replaces it, so an older one goes stale. { evd: true, k: create | edit, n (the preview's 12-letter
+// nonce, in its buttons), by (the officer's uid), made (when the preview was made), exp (an hour on; Change renews it,
+// up to 3 hours after made), ev (the event: title, type, start, dur, notes, signup, size, tanks, healers, close, sr,
+// raiders), auto (its size came from a raid's name, so another raid's name changes it), busy (when an Add to calendar
+// or Save click took it: for a minute no other click acts on it; 0 once that click is done and the draft stays) };
+// create also: ids (a new event id per week, made with the preview, so the events are made once however often Add to
+// calendar is clicked); edit also: eid, old (the event as the preview found it, as evNorm gives it), ph (the webhook
+// its post is under, '' when not posted), hr (how many hard reserves it has). An update or delete is a commit with the
+// updateTime it was read with, so a run never overwrites or deletes a newer preview's.
+const draftPath = (c, did) => `${c.g}/bot/ev-${did}`;
+const nonce = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), b => (b % 36).toString(36)).join('');
+const ID_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(20)), b => ID_CHARS[b % 62]).join(''); // as Firestore's own
+const ID_LIKE = /^[A-Za-z0-9]{20}$/; // an event id, as the site and newId make them
+const draftData = ({ id, ...d }) => d; // (the document as read, without its id)
+const changedSince = e => !!e && ['FAILED_PRECONDITION', 'NOT_FOUND'].includes(e.code);
+const BUSY_MS = 60e3;     // a click that took a draft (busy) keeps it this long at most, also when its run died
+const DRAFT_MAX = 3 * 36e5; // Change renews a draft up to this long after its preview was made
+const busyNow = d => Date.now() - (Number(d.busy) || 0) < BUSY_MS;
+// Delete a draft as it was read: not if it changed since (a newer preview's)
+const dropRead = (bot, path, d) => bot.commit([{ del: path, ut: d.ut }]).catch(e => { if (!changedSince(e)) throw e; });
+// The same once the event is written: an error doesn't stop the answer (the daily round deletes what's left)
+const dropLate = (bot, path, d) => dropRead(bot, path, d).catch(e => console.log('discord event draft:', noIds((e && e.message) || e)));
+// The draft a click on preview n needs: { draft }, or { answer } (another preview's, or none: a note below; over an
+// hour old: it goes, and so do the preview's buttons)
+async function draftFor(c, did, d, n) {
+  if (!d || !d.evd || d.n !== n) return { answer: STALE };
+  if (!(Date.now() < d.exp)) {
+    await dropRead(c.bot, draftPath(c, did), d);
+    return { answer: { content: 'This preview is more than an hour old. Run /bisbound-event again.' } };
+  }
+  return { draft: d };
+}
+// The ids of a create draft's weeks that are on the calendar already (only once an Add to calendar click took it: busy
+// is set; one read)
+async function addedOf(c, d) {
+  if (d.k !== 'create' || !('busy' in d) || !Array.isArray(d.ids) || !d.ids.length) return [];
+  return (await c.bot.getAll(d.ids.map(id => `${c.g}/events/${id}`))).filter(Boolean).map(e => e.id);
+}
+const onCalendar = (k, n) => `${k === n ? (n === 1 ? 'it\'s' : `all ${n} weeks are`) : `${k} of ${n} weeks are`} on the calendar already`;
+// Cancel on a preview: its draft goes (not a newer preview's). A click acting on it right now answers instead. A create
+// draft with weeks on the calendar already says so: they stay.
+async function previewCancelled(env, user, n) {
+  const did = didOf(user);
+  if (!did) return { followup: true, ...NO_DID };
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`bot/ev-${did}`], run);
+  const d = c.more[0];
+  if (!d || !d.evd) return { content: 'Nothing to cancel: this preview was already used or cancelled, or it expired.' };
+  if (d.n !== n) return STALE;
+  if (busyNow(d)) return null;
+  const added = await addedOf(c, d), k = added.length;
+  try { await c.bot.commit([{ del: draftPath(c, did), ut: d.ut }]); } catch (e) { if (changedSince(e)) return null; throw e; }
+  if (!k) return { content: 'Not saved: nothing changed.' };
+  const all = d.ids.length, title = md(String((d.ev && d.ev.title) || ''));
+  const text = all === 1 ? `**${title}** is on the calendar already: it stays. To cancel it, use /bisbound-event delete.`
+    : `${upFirst(onCalendar(k, all))}: they stay${k < all ? `, the other ${all - k} aren't added` : ''}. To cancel one, use /bisbound-event delete.`;
+  return { content: text, components: [{ type: 1, components: [openButton(added[0])] }] };
+}
+// The daily round (04:45 UTC): drafts over an hour old, of previews nobody added, saved or cancelled. How many went.
+async function dropOldDrafts(c, now) {
+  const old = (await c.bot.query(c.g, 'bot', [['evd', '==', true]])).filter(d => !(now < d.exp)).slice(0, 400);
+  if (!old.length) return 0;
+  try { await c.bot.commit(old.map(d => ({ del: `${c.g}/bot/${d.id}`, ut: d.ut }))); } catch (e) { if (changedSince(e)) return 0; throw e; }
+  return old.length;
+}
+
+// ── the preview ──
+const onOff = v => (v ? 'on' : 'off');
+const sizeText = n => (n ? `${n} players` : 'no limit');
+const spotsText = n => (n ? String(n) : 'no limit');
+const srText = n => (n ? `${n} per player` : 'off');
+// What an edit changes, with the site form's names
+function changesOf(old, ev) {
+  const out = [];
+  if (old.title !== ev.title) out.push(`Title "${md(old.title)}" → "${md(ev.title)}"`);
+  if (old.type !== ev.type) out.push(`Type ${EV_TYPES[old.type][0]} → ${EV_TYPES[ev.type][0]}`);
+  if (old.start !== ev.start) out.push(`Start <t:${sec(old.start)}:f> → <t:${sec(ev.start)}:f> (${hmOf(parisParts(ev.start))} realm time)`);
+  if (old.dur !== ev.dur) out.push(`Length ${durText(old.dur)} → ${durText(ev.dur)}`);
+  if (old.notes !== ev.notes) out.push(!old.notes ? 'Notes added' : !ev.notes ? 'Notes removed' : 'Notes changed');
+  if (old.signup !== ev.signup) out.push(`Sign-ups ${onOff(old.signup)} → ${onOff(ev.signup)}`);
+  if (old.raiders !== ev.raiders) out.push(`Raiders only ${onOff(old.raiders)} → ${onOff(ev.raiders)}`);
+  if (old.size !== ev.size) out.push(`Group size ${sizeText(old.size)} → ${sizeText(ev.size)}`);
+  if (old.close !== ev.close) out.push(`Sign-ups close ${closeLabel(old.close)} → ${closeLabel(ev.close)}`);
+  if (old.tanks !== ev.tanks) out.push(`Tank spots ${spotsText(old.tanks)} → ${spotsText(ev.tanks)}`);
+  if (old.healers !== ev.healers) out.push(`Healer spots ${spotsText(old.healers)} → ${spotsText(ev.healers)}`);
+  if (old.sr !== ev.sr) out.push(`Soft reserves ${srText(old.sr)} → ${srText(ev.sr)}`);
+  return out;
+}
+const roleOf2 = (c, ev) => (ev.raiders ? c.cfg.rrole : c.cfg.role) || '';
+const pingOf = (c, ev) => (roleOf2(c, ev) ? `, mentioning <@&${roleOf2(c, ev)}>` : '');
+const NO_RAIDER_CHANNEL = 'Raiders only: not posted (no Raider channel: /bisbound-setup raiders:True).';
+// Where a new event's posts go (a create preview)
+function postPlan(c, ev, starts, now) {
+  const hook = hookOf(c, ev);
+  if (!c.cfg.on || !(c.hook || c.rhook)) return 'not posted: the bot is off.';
+  if (!hook) return ev.raiders ? NO_RAIDER_CHANNEL : 'not posted: the bot is off.';
+  const ping = pingOf(c, ev);
+  const soon = starts.filter(s => now <= evEnd({ ...ev, start: s }) && s - now <= POST_AHEAD).length;
+  if (starts.length === 1) {
+    if (now > evEnd(ev)) return 'not posted: it\'s over.';
+    return soon ? `goes in ${chan(hook)} now${ping}.` : `goes in ${chan(hook)} on <t:${sec(ev.start - POST_AHEAD)}:D>, two weeks before.`;
+  }
+  const role = roleOf2(c, ev), firstPing = role ? ` (the first mentioning <@&${role}>)` : '';
+  if (!soon) return `each goes in ${chan(hook)} two weeks before it starts.`;
+  if (soon === starts.length) return `all go in ${chan(hook)} now${firstPing}.`;
+  return soon === 1 ? `the first goes in ${chan(hook)} now${ping}, the rest two weeks before each.`
+    : `the first ${soon} go in ${chan(hook)} now${firstPing}, the rest two weeks before each.`;
+}
+// What happens to an event's post when an edit is saved (ph: the webhook it's under now)
+function postFate(c, ev, ph, now) {
+  const live = ph ? hookById(c, ph) : null, hook = hookOf(c, ev);
+  if (!c.cfg.on || !(c.hook || c.rhook)) return live ? `Its post in ${chan(live)} stays as it is: the bot is off.` : 'Not posted: the bot is off.';
+  const soon = now <= evEnd(ev) && ev.start - now <= POST_AHEAD, on = `on <t:${sec(ev.start - POST_AHEAD)}:D>`;
+  if (live && hook && live.id === hook.id) return `Its post in ${chan(live)} is updated.`;
+  if (live && !hook) return `Its post in ${chan(live)} is deleted: no Raider channel.`;
+  if (live) return soon ? `Its post moves to ${chan(hook)} as a new post${pingOf(c, ev)}.` : `Its post in ${chan(live)} is deleted: it goes in ${chan(hook)} ${on}.`;
+  if (!hook) return ev.raiders ? upFirst(NO_RAIDER_CHANNEL) : 'Not posted: the bot is off.';
+  if (now > evEnd(ev)) return 'Not posted: it\'s over.';
+  return soon ? `Goes in ${chan(hook)} now${pingOf(c, ev)}.` : `Not posted yet: it goes in ${chan(hook)} ${on}.`;
+}
+// A preview, only the officer sees it: what will be saved, the post as players will see it, and the buttons. d: the
+// draft; sus: the event's sign-ups (edit); same: events with the same name on those days (create); warn: a first line;
+// part: some of its weeks are on the calendar already (create), so only Add to calendar stays.
+function renderPreview(c, d, { sus = [], same = [], warn = '', part = false } = {}) {
+  const ev = d.ev, now = Date.now(), create = d.k === 'create';
+  part = part && create;
+  const starts = create ? weekStarts(ev.start, d.ids.length).starts || [ev.start] : [ev.start];
+  const s = sec(ev.start), lines = [];
+  if (warn) lines.push(warn);
+  if (!part) lines.push(create ? '**Preview** (only you see it). Nothing is saved until you click Add to calendar.' : '**Edit preview** (only you see it). Nothing changes until you click Save.');
+  const changes = create ? [] : changesOf(d.old, ev);
+  if (!create) lines.push(changes.length ? `**Changes:** ${changes.join(' · ')}` : '**No changes yet:** give options to /bisbound-event edit, or click Change.');
+  lines.push(`**Starts** ${hmOf(parisParts(ev.start))} realm time (Paris): <t:${s}:F> your time, <t:${s}:R>.`);
+  if (starts.length > 1) lines.push(`**Weekly, ${starts.length} times:** ${starts.map(x => `<t:${sec(x)}:D>`).join(', ')}`);
+  lines.push(`**Sign-ups:** ${[...(ev.signup ? [`close ${closeLabel(ev.close)}`, ev.sr ? `${plural(ev.sr, 'soft reserve')} each` : 'no soft reserves'] : ['off']), ...(ev.raiders ? ['Raiders only'] : [])].join(' · ')}`);
+  lines.push(create ? `**Discord:** ${postPlan(c, ev, starts, now)}` : postFate(c, ev, d.ph, now));
+  if (ev.start < now) lines.push('**In the past.**');
+  else if (ev.signup && now >= closesAt(ev)) lines.push('**Sign-ups are closed already.**');
+  if (ev.type === 'raid' && ev.signup && ev.sr > 0 && !raidOf(ev)) lines.push(`**No Soft reserve tab:** the title names no raid (${RAIDS.map(r => r.name).join(', ')}).`);
+  if (!create && !d.old.raiders && ev.raiders) lines.push('**Players already signed up stay in the line-up, also those who aren\'t Raiders.**');
+  if (!create && d.hr > 0 && raidOf(d.old) !== raidOf(ev)) lines.push(`**Its ${plural(d.hr, 'hard reserve')} ${d.hr === 1 ? 'stays: change it' : 'stay: change them'} on the site.**`);
+  if (same.length) lines.push(`**Already on the calendar that day:** ${same.slice(0, 3).map(e => `${md(clip(String(e.title), 60))} <t:${sec(e.start)}:f>`).join(', ')}`);
+  const embed = postOf(ev, sus, create ? d.ids[0] : d.eid, c.cfg, '', now).embeds[0];
+  if (create) delete embed.url;
+  return {
+    content: lines.join('\n'),
+    embeds: [embed],
+    components: [{ type: 1, components: [
+      { type: 2, style: 3, label: create ? 'Add to calendar' : 'Save', custom_id: `ev:ok:${d.n}`, ...(create || changes.length ? {} : { disabled: true }) },
+      ...(part ? [] : [
+        { type: 2, style: 2, label: 'Change title, time or notes', custom_id: `ev:ch:${d.n}` },
+        { type: 2, style: 2, label: 'Cancel', custom_id: `ev:no:${d.n}` },
+      ]),
+    ] }],
+  };
+}
+// Events with the same name (as the site finds a raid in a title) on the same realm days as a new event's weeks
+async function sameDay(c, d) {
+  const starts = weekStarts(d.ev.start, d.ids.length).starts || [d.ev.start];
+  const first = parisParts(starts[0]), last = dayAfter(parisParts(starts[starts.length - 1]), 1);
+  const from = parisMs(first.y, first.mo, first.d, 0, 0) || starts[0] - DAY, to = parisMs(last.y, last.mo, last.d, 0, 0) || starts[starts.length - 1] + DAY;
+  const days = new Set(starts.map(dayOf)), name = normRaid(d.ev.title);
+  const evs = await c.bot.query(c.g, 'events', [['start', '>=', from], ['start', '<', to]]);
+  return evs.filter(e => !d.ids.includes(e.id) && days.has(dayOf(e.start)) && normRaid(e.title) === name).sort((a, b) => a.start - b.start);
+}
+
+// ── /bisbound-event ──
+const PICK_EVENT = { content: 'Pick the event from the list: start typing its name or date.' };
+// No such event: gone, for an event's id; else text typed without picking from the list
+const notFound = eid => (ID_LIKE.test(eid) ? { content: 'That event isn\'t on the calendar any more.' } : PICK_EVENT);
+// The command: create or edit (a preview), or delete (it asks first).
+async function eventCommand(env, i, user) {
+  const did = didOf(user);
+  if (!did) return NO_DID;
+  const sub = ((i.data && i.data.options) || [])[0] || {};
+  const o = Object.fromEntries((sub.options || []).map(x => [x.name, x.value]));
+  if (sub.name === 'create') return createPreview(env, i, user, did, o);
+  if (sub.name !== 'edit' && sub.name !== 'delete') return { content: 'BiSbound doesn\'t know this one.' };
+  // (Discord doesn't hold an option to its suggestions: the event is checked again)
+  const eid = String(o.event == null ? '' : o.event);
+  if (!/^[\w-]{1,60}$/.test(eid)) return PICK_EVENT;
+  return sub.name === 'edit' ? editPreview(env, i, user, did, eid, o) : deletePrompt(env, i, user, did, eid);
+}
+// create: the preview of the new event (and its weeks), and its draft
+async function createPreview(env, i, user, did, o) {
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [], run);
+  const who = await discordOfficer(env, c, i, user, c.ol);
+  if (who.answer) return who.answer;
+  const now = Date.now(), r = evFrom(o, null, { now });
+  if (r.bad.length) return { content: `${r.bad.join('\n')}\nNothing was saved: run /bisbound-event create again.` };
+  const d = { evd: true, k: 'create', n: nonce(), by: who.officer.uid, made: now, exp: now + DRAFT_MS, ev: r.ev, auto: r.auto, ids: Array.from({ length: r.n }, newId) };
+  const same = await sameDay(c, d);
+  await c.bot.set(draftPath(c, did), d);
+  return renderPreview(c, d, { same });
+}
+// edit: the preview of the event with the options given on top, and its draft
+async function editPreview(env, i, user, did, eid, o) {
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`events/${eid}`, `dposts/${eid}`], run);
+  const [cur, post] = c.more;
+  const who = await discordOfficer(env, c, i, user, c.ol);
+  if (who.answer) return who.answer;
+  if (!cur) return notFound(eid);
+  const now = Date.now(), old = evNorm(cur), r = evFrom(o, old, { now });
+  if (r.bad.length) return { content: `${r.bad.join('\n')}\nNothing was saved: run /bisbound-event edit again.` };
+  const live = post && post.msg && !post.gone ? hookById(c, post.hook) : null;
+  const d = { evd: true, k: 'edit', n: nonce(), by: who.officer.uid, made: now, exp: now + DRAFT_MS, ev: r.ev, auto: r.auto, eid, old, ph: live ? live.id : '', hr: hrOf(cur).length };
+  const sus = r.ev.signup ? await c.bot.query(c.g, 'signups', [['eid', '==', eid]]) : [];
+  await c.bot.set(draftPath(c, did), d);
+  return renderPreview(c, d, { sus });
+}
+// The Change button: a form with the preview's title, date, time and notes. It must open at once (no read fits in
+// Discord's 3 seconds), so they come from the preview's embed: its title, its time stamp (the start), and its
+// description up to the date line (the notes, as postOf puts them first). Without those: why not.
+function changeModal(i, n) {
+  const e = i.message && Array.isArray(i.message.embeds) ? i.message.embeds[0] : null;
+  const start = e ? Date.parse(e.timestamp || '') : NaN, desc = e ? String(e.description || '') : '';
+  const no = { type: 4, data: { content: 'This preview can\'t be changed: run /bisbound-event again.', flags: 64 } };
+  if (!e || typeof e.title !== 'string' || !e.title || Number.isNaN(start)) return no;
+  let notes = '';
+  if (!desc.startsWith('\u{1F5D3}️ <t:')) {
+    const k = desc.lastIndexOf(`\n\n\u{1F5D3}️ <t:${sec(start)}:D>`);
+    if (k < 0) return no; // (never a form without its notes: sending it would clear them)
+    notes = desc.slice(0, k);
+  }
+  const p = parisParts(start);
+  const input = (custom_id, style, max_length, required, value, more = {}) => ({ type: 4, custom_id, style, max_length, required, ...more, ...(value ? { value } : {}) });
+  return { type: 9, data: { custom_id: `ev:cm:${n}`, title: 'Title, date, time and notes', components: [
+    { type: 18, label: 'Title', component: input('title', 1, 60, true, e.title.slice(0, 60), { min_length: 1 }) },
+    { type: 18, label: 'Date', description: 'EU realm time (Paris): 2026-12-23, 23/12 or fri', component: input('date', 1, 30, true, ymdOf(p)) },
+    { type: 18, label: 'Start', description: 'EU realm time (Paris), e.g. 20:00', component: input('time', 1, 10, true, hmOf(p)) },
+    { type: 18, label: 'Notes', description: 'Where to meet, what to bring, loot rules…', component: input('notes', 2, 1000, false, notes.slice(0, 1000)) },
+  ] } };
+}
+// The Change form, sent: the draft and the preview change (what couldn't be read is said, and nothing changes). Only
+// for the officer who made the preview, while they still are one (it shows the line-up and same-day events).
+async function changeSent(env, i, user, n) {
+  const did = didOf(user);
+  if (!did) return { followup: true, ...NO_DID };
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`bot/ev-${did}`], run);
+  const got = await draftFor(c, did, c.more[0], n);
+  if (got.answer) return got.answer;
+  const d0 = got.draft, v = modalVals(i);
+  if (officerWhy(env, c.cfg, i, c.ol)) return { followup: true, ...(await discordOfficer(env, c, i, user, c.ol)).answer };
+  if (c.ol.uid !== d0.by) return STALE; // (their Discord account was linked to another BiSbound account since)
+  // (an Add to calendar or Save click is at work: it answers; a form isn't a double click, so say why it's dropped)
+  if (busyNow(d0)) return { followup: true, content: 'Your last click on this preview is still at work, so this change wasn\'t made. Try again in a minute.' };
+  const added = await addedOf(c, d0), k = added.length, all = d0.k === 'create' ? d0.ids.length : 1;
+  if (k) { // (a mixed series otherwise: the rest of the weeks are made from the draft as it is)
+    return renderPreview(c, d0, { part: true, warn: `**Not changed:** ${onCalendar(k, all)}. Click Add to calendar to ${k < all ? 'add the rest' : 'finish'}.` });
+  }
+  const r = evFrom({ title: v.title, date: v.date, time: v.time, notes: v.notes }, d0.ev, { auto: !!d0.auto, weeks: d0.k === 'create' ? d0.ids.length : 1 });
+  let d = d0;
+  if (!r.bad.length) {
+    const made = Number(d0.made) || d0.exp - DRAFT_MS; // (a draft from before made: its last renewal)
+    d = { ...draftData(d0), made, ev: r.ev, auto: r.auto, exp: Math.min(Date.now() + DRAFT_MS, made + DRAFT_MAX) };
+    try { await c.bot.commit([{ path: draftPath(c, did), data: d, ut: d0.ut }]); } catch (e) { if (changedSince(e)) return STALE; throw e; }
+  }
+  const more = d.k === 'create' ? { same: await sameDay(c, d) } : { sus: d.ev.signup ? await c.bot.query(c.g, 'signups', [['eid', '==', d.eid]]) : [] };
+  const bad = r.bad.join(' ');
+  return renderPreview(c, d, { ...more, warn: bad ? `**Not changed:** ${bad.charAt(0).toLowerCase()}${bad.slice(1)}` : '' });
+}
+// Add to calendar (create) or Save (edit) on a preview
+async function okClicked(env, i, user, n) {
+  const did = didOf(user);
+  if (!did) return { followup: true, ...NO_DID };
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`bot/ev-${did}`], run);
+  const got = await draftFor(c, did, c.more[0], n);
+  if (got.answer) return got.answer;
+  const d0 = got.draft;
+  if (officerWhy(env, c.cfg, i, c.ol)) return { followup: true, ...(await discordOfficer(env, c, i, user, c.ol)).answer };
+  if (c.ol.uid !== d0.by) return STALE; // (their Discord account was linked to another BiSbound account since)
+  // only one click acts on a draft: it takes it (busy, only if unchanged since read); a double click's twin says nothing
+  if (busyNow(d0)) return null;
+  const path = draftPath(c, did);
+  let ut;
+  try { [ut] = await c.bot.commit([{ path, data: { busy: Date.now() }, mask: ['busy'], ut: d0.ut }]); } catch (e) { if (changedSince(e)) return null; throw e; }
+  const d = Object.defineProperty({ ...d0 }, 'ut', { value: ut }); // (the draft as now: its delete needs this updateTime)
+  // the draft stays for another click: free it again (if that fails, busy runs out after a minute)
+  const keep = async out => {
+    await c.bot.commit([{ path, data: { busy: 0 }, mask: ['busy'], ...(ut ? { ut } : { exists: true }) }]).catch(e => { if (!changedSince(e)) console.log('discord event draft:', noIds(e.message || e)); });
+    return out;
+  };
+  try { return await (d.k === 'create' ? addEvents(env, i, user, c, did, d, keep) : saveEvent(env, i, user, c, did, d, keep)); } catch (e) { await keep(); throw e; } // (an error before the event was written)
+}
+// Add to calendar: each week's event, as the officer, with its id from the draft and only if it isn't there yet (so the
+// events are made once). Then the posts of the ones within the two weeks (only the first mentions the role), and the
+// draft goes. keep: for an answer that leaves the draft for another click (once the events are written, nothing
+// throws: the answer says what was done).
+async function addEvents(env, i, user, c, did, d, keep) {
+  const { bot, g, run } = c, now = Date.now(), k0 = d.ids.length;
+  const w = weekStarts(d.ev.start, k0);
+  if (w.bad) throw new Error('a week without its start'); // (checked when the preview was made)
+  const got = await bot.getAll([`${g}/members/${c.ol.uid}`, ...d.ids.map(id => `${g}/events/${id}`), ...d.ids.map(id => `${g}/dposts/${id}`)]);
+  const had = got.slice(1, 1 + k0), posts = got.slice(1 + k0);
+  const who = await discordOfficer(env, c, i, user, c.ol, got[0]);
+  if (who.answer) return keep({ followup: true, ...who.answer });
+  const me = await officerDb(env, who.officer, run);
+  const evs = d.ids.map((id, k) => had[k] || { ...d.ev, start: w.starts[k], by: who.officer.uid, at: now });
+  const todo = d.ids.map((id, k) => k).filter(k => !had[k]);
+  let done;
+  try {
+    done = (await officerCommits(me, todo.map(k => ({ path: `${g}/events/${d.ids[k]}`, data: evs[k], exists: false })), run, 3, who.officer.uid)).done;
+  } catch (e) {
+    // (only another click on this preview makes these ids: it answers)
+    if (['ALREADY_EXISTS', 'FAILED_PRECONDITION'].includes(e.code)) return null;
+    if (!e.done) { if (e.status === 403) return keep({ followup: true, ...NO_OFFICER }); throw e; }
+    console.log('discord event add:', noIds(e.message || e));
+    done = e.done;
+  }
+  const made = new Set(todo.slice(0, done));
+  if (done < todo.length) { // (the same ids: another click adds only the rest; nothing else to click, or the series mixes)
+    return keep(renderPreview(c, d, { part: true, warn: `**Added ${k0 - todo.length + done} of ${k0} weeks.** BiSbound didn't take the rest: click Add to calendar again.` }));
+  }
+  // the posts: the ones within the two weeks now (the others two weeks before each, by the round every 15 minutes)
+  const hook = c.cfg.on ? hookOf(c, d.ev) : null;
+  let first = null, posted = 0, failed = null, late = 0;
+  if (hook) {
+    for (let k = 0; k < k0; k++) {
+      const p = posts[k], ev = evs[k];
+      if ((p && p.msg && !p.gone) || now > evEnd(ev) || ev.start - now > POST_AHEAD) continue;
+      if (run.left < (made.has(k) ? 4 : 5) + 3) { late++; continue; }
+      try {
+        const r = await syncEvent(env, c, d.ids[k], { ev, post: p || null, sus: made.has(k) ? [] : null, quiet: posted > 0 });
+        if (r && r.posted) { posted++; first = first || r; }
+      } catch (e) { console.log('discord event post:', noIds(e.message || e)); failed = failed || e; }
+    }
+  }
+  evCache.list = null;
+  await dropLate(bot, draftPath(c, did), d);
+  // the answer
+  const s = w.starts[0];
+  const lines = [];
+  if (k0 === 1) {
+    let where = '';
+    if (posted) where = ` Posted in ${chan(first.hook)}.`;
+    else if (!c.cfg.on || !(c.hook || c.rhook)) where = ' Not posted: the bot is off.';
+    else if (!hook) where = d.ev.raiders ? ' Not posted: Raiders-only events need /bisbound-setup raiders:True.' : ' Not posted: the bot is off.';
+    else if (now > evEnd(evs[0])) where = ' Not posted: it\'s over.';
+    else if (s - now > POST_AHEAD) where = ` It's posted in ${chan(hook)} on <t:${sec(s - POST_AHEAD)}:D>.`;
+    else if (late) where = ` It's posted in ${chan(hook)} within 15 minutes.`;
+    lines.push(`Added: **${md(d.ev.title)}**, <t:${sec(s)}:F>.${where}`);
+  } else {
+    let where;
+    if (!c.cfg.on || !(c.hook || c.rhook)) where = 'not posted: the bot is off.';
+    else if (!hook) where = d.ev.raiders ? 'not posted: Raiders-only events need /bisbound-setup raiders:True.' : 'not posted: the bot is off.';
+    else if (posted === k0) where = `all posted in ${chan(hook)}.`;
+    else if (posted) where = `the first ${posted === 1 ? '' : `${posted} `}posted in ${chan(hook)}, the rest two weeks before each.`;
+    else where = `each is posted in ${chan(hook)} two weeks before.`;
+    lines.push(`${k0} weekly events added (${w.starts.map(x => `<t:${sec(x)}:D>`).join(', ')}): ${where}`);
+  }
+  if (failed) lines.push(/^post 404/.test(failed.message) ? 'Discord didn\'t take the post: the bot\'s webhook is gone: run /bisbound-setup in that channel again.'
+    : 'Discord didn\'t take the post: the bot tries again within 15 minutes.');
+  const buttons = [...(first ? [{ type: 2, style: 5, label: 'To the post', url: jumpUrl(first.hook, first) }] : []), openButton(d.ids[0])];
+  return { content: lines.join('\n'), components: [{ type: 1, components: buttons }] };
+}
+// Save: only what the preview changed, on top of the event as it is now (another officer's change to anything else
+// stays), as the officer and only if it hasn't changed since it was read (once more after a fresh read). The whole
+// document, as the site's form writes it (its hard reserves kept). Then the post, and with a Raiders-only switch the
+// sign-ups, soft reserves and raid groups follow (Finish does the rest when the run's budget runs out). keep: for an
+// answer that leaves the draft for another click. Once the event is written nothing throws: what failed after it is
+// left to the round every 15 minutes (the post) or Finish (the switch), and the answer says so.
+async function saveEvent(env, i, user, c, did, d, keep) {
+  const { bot, g, run } = c, eid = d.eid, path = `${g}/events/${eid}`;
+  const got = await bot.getAll([`${g}/members/${c.ol.uid}`, path, `${g}/dposts/${eid}`]);
+  let cur = got[1];
+  const post = got[2];
+  const who = await discordOfficer(env, c, i, user, c.ol, got[0]);
+  if (who.answer) return keep({ followup: true, ...who.answer });
+  const gone = async () => {
+    await dropLate(bot, draftPath(c, did), d);
+    return { content: `**${md(d.ev.title)}** isn't on the calendar any more. Nothing was saved.`, components: [{ type: 1, components: [openButton(eid)] }] };
+  };
+  if (!cur) return gone();
+  const patch = Object.fromEntries(EV_KEYS.filter(k => d.ev[k] !== d.old[k]).map(k => [k, d.ev[k]]));
+  if (!Object.keys(patch).length) return keep({ followup: true, content: 'Nothing to save.' });
+  const me = await officerDb(env, who.officer, run);
+  let doc, theirs;
+  for (let tries = 0; ; tries++) {
+    const base = evNorm(cur);
+    theirs = EV_KEYS.some(k => !(k in patch) && base[k] !== d.old[k]);
+    doc = { ...base, ...patch, ...(hrOf(cur).length ? { hr: hrOf(cur) } : {}), by: cur.by || who.officer.uid, at: Date.now() };
+    try { await me.commit([{ path, data: doc, ...(cur.ut ? { ut: cur.ut } : { exists: true }) }]); break; } catch (e) {
+      if (e.status === 403) return keep({ followup: true, ...NO_OFFICER });
+      if (!changedSince(e)) throw e;
+      if (tries) return keep({ followup: true, content: 'This event changed on BiSbound just now. Nothing was saved: click Save again.' });
+      cur = await bot.get(path);
+      if (!cur) return gone();
+    }
+  }
+  const switched = cur.raiders !== doc.raiders; // (an event from before Raiders-only events counts as switched, as on the site)
+  let sus = [];
+  if (doc.signup || switched) {
+    try { sus = await bot.query(g, 'signups', [['eid', '==', eid]]); } catch (e) { console.log('discord event sign-ups:', noIds(e.message || e)); sus = null; }
+  }
+  // the post: updated, moved to the other channel, posted, or later by the round every 15 minutes
+  const live = post && post.msg && !post.gone ? hookById(c, post.hook) : null, hook = hookOf(c, doc), now = Date.now();
+  const on = !!c.cfg.on && !!(c.hook || c.rhook);
+  let r = null, late = false, marked = true;
+  if (on) {
+    const rm = live && Array.isArray(post.rm) ? post.rm.length : 0;
+    const cost = live && (!hook || live.id !== hook.id) ? 2 * (1 + rm) + 1 + (hook ? 4 : 0) : live ? 3 : 4;
+    if (sus && run.left >= cost + 3 + (switched ? 3 : 0)) { // (then the fixes' two reads and a commit, the draft and the answer)
+      try { r = await syncEvent(env, c, eid, { ev: doc, post: post || null, sus }); } catch (e) { console.log('discord event post:', noIds(e.message || e)); late = true; }
+    } else late = true;
+    // (the round redraws it, and redoes a move or a new post)
+    if (late && live) marked = await bot.commit([{ path: `${g}/dposts/${eid}`, data: { dirty: true }, mask: ['dirty'], exists: true }]).then(() => true, () => false);
+  }
+  // (sign-ups not read: Finish reads them again)
+  const left = !switched ? 0 : sus ? (await raidersFollow(me, c, eid, doc.raiders, sus, run, 3, who.officer.uid)).left : null;
+  evCache.list = null;
+  await dropLate(bot, draftPath(c, did), d);
+  const due = !!hook && now <= evEnd(doc) && doc.start - now <= POST_AHEAD, when = hook ? `on <t:${sec(doc.start - POST_AHEAD)}:D>` : '';
+  let said = '';
+  if (!on) said = '';
+  else if (late) said = live ? (marked ? 'The post updates within 15 minutes.' : 'The post shows the old details until its next update.') : due ? `It's posted in ${chan(hook)} within 15 minutes.` : '';
+  else if (live && hook && live.id === hook.id) said = `Its post in ${chan(live)} is updated.`;
+  else if (live && hook) said = r && (r.posted || r.away) ? `Its post moved to ${chan(hook)}.` : `Its post in ${chan(live)} is removed${due || now > evEnd(doc) ? '' : `: it goes in ${chan(hook)} ${when}`}.`;
+  else if (live) said = `Its post in ${chan(live)} is removed: Raiders-only events need /bisbound-setup raiders:True.`;
+  else if (r && r.posted) said = `Posted in ${chan(hook)}.`;
+  else if (hook && doc.start - now > POST_AHEAD) said = `It's posted in ${chan(hook)} ${when}.`;
+  else if (!hook && doc.raiders) said = 'Not posted: Raiders-only events need /bisbound-setup raiders:True.';
+  const lines = [`Saved: **${md(doc.title)}**, <t:${sec(doc.start)}:F>.${said ? ` ${said}` : ''}`];
+  if (theirs) lines.push('Someone changed this event on BiSbound after your preview: their changes stay, yours are on top.');
+  const follow = left === null || left > 0;
+  if (follow) lines.push(followLine(left, doc.raiders));
+  return { content: lines.join('\n'), components: [{ type: 1, components: [...(follow ? [finishButton(eid)] : []), openButton(eid)] }] };
+}
+// n: how many still have to follow (null: not known)
+const followLine = (n, v) => `${n === null ? 'Sign-ups and reserves' : plural(n, 'sign-up or reserve')} still ${n === 1 ? 'has' : 'have'} to follow ${v ? 'Raiders only' : 'the switch'}: click Finish, or ${n === 1 ? 'it follows' : 'they follow'} the next time an officer opens BiSbound.`;
+const finishButton = eid => ({ type: 2, style: 2, label: 'Finish', custom_id: `ev:fx:${eid}` });
+
+// The rules' reads of one officer write, counted as Firebase's batched-write example counts them (each call once per
+// write, exists() and get() of one document apart, those of a commit's writes added up; 20 at most a commit). isOfficer()
+// reads the officer's member document twice (exists, get). A delete or an event: 2. A raid group's raiders: 4 (and its
+// event, twice). A sign-up's raiders: 5 (signupFields' event twice, isMember twice, discordSignup's member document of
+// its player; raidersFix reads nothing new). A soft reserve's raiders: 3 (its event once more), but 5 for the officer's
+// own (ownReserve comes first, and reads the event and their sign-up, exists and get).
+function ruleReads(w, uid) {
+  const p = w.del || w.path;
+  if (w.del || p.includes('/events/')) return 2;
+  if (p.includes('/comps/')) return 4;
+  if (p.includes('/signups/')) return 5;
+  if (p.includes('/reserves/')) return p.endsWith(`_${uid}`) ? 5 : 3;
+  return 2;
+}
+// Officer writes, in order, a few commits at a time: at most 18 of those rule reads and 400 writes each (9 events or
+// deletes, 3 sign-ups' raiders, 6 soft reserves' or 4 raid groups'), while the run's budget keeps tail (the requests
+// what comes after needs). The bot's commitParts counts for the bot's own rules. { done, left }: writes sent, and not.
+// A refused commit throws, with e.done.
+async function officerCommits(me, writes, run, tail, uid) {
+  let done = 0;
+  while (done < writes.length) {
+    let k = done, reads = 0;
+    while (k < writes.length && k - done < 400 && (k === done || reads + ruleReads(writes[k], uid) <= 18)) reads += ruleReads(writes[k++], uid);
+    if (run.left - 1 < tail) break;
+    try { await me.commit(writes.slice(done, k)); } catch (e) { if (e && typeof e === 'object') e.done = done; throw e; }
+    done = k;
+  }
+  return { done, left: writes.length - done };
+}
+// A Raiders-only switch: the event's raid groups, sign-ups and soft reserves take its raiders, as the site's raidersOf
+// does, only the ones that differ, as the officer (the rules' raidersFix; only if they're still there). Always after the
+// event's own commit: the rules of a commit see the event as it was before it. While the run's budget lasts (keeping
+// tail); { left }: how many are still to do (the site's fixRaiders, on any officer's page, does them too).
+async function raidersFollow(me, c, eid, v, sus, run, tail, uid) {
+  const { g } = c, fix = path => ({ path, data: { raiders: v }, mask: ['raiders'], exists: true });
+  const mine = sus.filter(s => s.raiders !== v);
+  if (run.left - 2 - 1 < tail) return { left: mine.length + 1 }; // (no room to read the rest: some are left at least)
+  let comp, rs;
+  try { [comp, rs] = await Promise.all([me.get(`${g}/comps/${eid}`), me.query(g, 'reserves', [['eid', '==', eid]])]); } catch (e) {
+    console.log('discord event raiders:', noIds(e.message || e));
+    return { left: mine.length + 1 }; // (as above)
+  }
+  const writes = [
+    ...(comp && comp.raiders !== v ? [fix(`${g}/comps/${eid}`)] : []),
+    ...mine.map(s => fix(`${g}/signups/${s.id}`)),
+    ...rs.filter(x => x.raiders !== v).map(x => fix(`${g}/reserves/${x.id}`)),
+  ];
+  try { return { left: (await officerCommits(me, writes, run, tail, uid)).left }; } catch (e) {
+    console.log('discord event raiders:', noIds(e.message || e));
+    return { left: writes.length - (e.done || 0) };
+  }
+}
+// Finish (after a Raiders-only switch): the rest of its sign-ups, soft reserves and raid groups follow
+async function finishClicked(env, i, user, eid) {
+  const did = didOf(user);
+  if (!did) return { followup: true, ...NO_DID };
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`events/${eid}`], run);
+  const [cur] = c.more;
+  const who = await discordOfficer(env, c, i, user, c.ol);
+  if (who.answer) return { followup: true, ...who.answer };
+  if (!cur) return { content: 'This event isn\'t on the calendar any more.' };
+  const me = await officerDb(env, who.officer, run), v = cur.raiders === true;
+  const sus = await c.bot.query(c.g, 'signups', [['eid', '==', eid]]);
+  const { left } = await raidersFollow(me, c, eid, v, sus, run, 2, who.officer.uid);
+  if (left) return { content: followLine(left, v), components: [{ type: 1, components: [finishButton(eid), openButton(eid)] }] };
+  return { content: `All sign-ups, soft reserves and raid groups of **${md(cur.title)}** ${v ? 'follow Raiders only now' : 'are for everyone now, like the event'}.`,
+    components: [{ type: 1, components: [openButton(eid)] }] };
+}
+// delete: what goes, and a button to confirm (no draft: the button carries the event and its start)
+async function deletePrompt(env, i, user, did, eid) {
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`events/${eid}`, `dposts/${eid}`], run);
+  const [cur, post] = c.more;
+  const who = await discordOfficer(env, c, i, user, c.ol);
+  if (who.answer) return who.answer;
+  if (!cur) return notFound(eid);
+  return cancelAsk(c, eid, cur, post, (await c.bot.query(c.g, 'signups', [['eid', '==', eid]])).length);
+}
+// (more: what a cancel that stopped partway deleted already; then no Keep it, as those are gone)
+function cancelAsk(c, eid, ev, post, n, more = '') {
+  const live = c.cfg.on && post && post.msg && !post.gone ? hookById(c, post.hook) : null;
+  return {
+    content: `Cancel **${md(ev.title)}**, <t:${sec(ev.start)}:F>? It goes from the calendar with its ${plural(n, 'sign-up')}, their soft reserves and the raid groups`
+      + `${live ? `, and its post in ${chan(live)} says it's cancelled` : ''}. This can't be undone.${more}`,
+    components: [{ type: 1, components: [
+      { type: 2, style: 4, label: 'Cancel the event', custom_id: `ev:dx:${eid}:${sec(ev.start).toString(36)}` },
+      ...(more ? [] : [{ type: 2, style: 2, label: 'Keep it', custom_id: 'ev:dk' }]),
+    ] }],
+  };
+}
+// Cancel the event: as the site's Cancel event, as the officer: its sign-ups (Discord-only players' too), its raid groups,
+// its soft reserves, and the event last (so a run that stops early leaves nothing without its event: clicking again
+// finishes it). What was made meanwhile goes after; then the post says it's cancelled. s: its start when asked (base 36).
+async function cancelEvent(env, i, user, eid, s) {
+  const did = didOf(user);
+  if (!did) return { followup: true, ...NO_DID };
+  const run = { left: EV_RUN };
+  const c = await evCtx(env, did, [`events/${eid}`, `dposts/${eid}`], run);
+  const { bot, g } = c, [cur, post] = c.more;
+  const who = await discordOfficer(env, c, i, user, c.ol);
+  if (who.answer) return { followup: true, ...who.answer };
+  const live = c.cfg.on && post && post.msg && !post.gone ? hookById(c, post.hook) : null;
+  if (!cur) { // (cancelled already: its post says so, if it doesn't yet)
+    if (live) await syncEvent(env, c, eid, { ev: null, post }).catch(e => console.log('discord event cancel:', noIds(e.message || e)));
+    return { content: 'This event is cancelled: it\'s off the calendar.' };
+  }
+  if (sec(cur.start).toString(36) !== s) return { content: `This event moved to <t:${sec(cur.start)}:F> after you asked. Nothing was cancelled: run /bisbound-event delete again.` };
+  const me = await officerDb(env, who.officer, run);
+  const [sus, rs] = await Promise.all([bot.query(g, 'signups', [['eid', '==', eid]]), me.query(g, 'reserves', [['eid', '==', eid]])]);
+  const kids = (a, b) => [...a.map(x => ({ del: `${g}/signups/${x.id}` })), { del: `${g}/comps/${eid}` }, ...b.map(x => ({ del: `${g}/reserves/${x.id}` }))];
+  const writes = [...kids(sus, rs), { del: `${g}/events/${eid}` }];
+  let done;
+  try { done = (await officerCommits(me, writes, run, 8, who.officer.uid)).done; } catch (e) {
+    if (e.status === 403 && !e.done) return { followup: true, ...NO_OFFICER };
+    console.log('discord event cancel:', noIds(e.message || e));
+    done = e.done || 0;
+  }
+  if (done < writes.length) { // the event stays: clicking again finishes it
+    const all = sus.length + rs.length;
+    return cancelAsk(c, eid, cur, post, sus.length, `\n\nDeleted ${Math.min(all, done > sus.length ? done - 1 : done)} of ${all} sign-ups and reserves. Click Cancel the event again to finish.`);
+  }
+  let n = sus.length, m = rs.length;
+  try { // made while it went (none can be made now: a sign-up and a soft reserve need their event)
+    const [sus2, rs2] = await Promise.all([bot.query(g, 'signups', [['eid', '==', eid]]), me.query(g, 'reserves', [['eid', '==', eid]])]);
+    if (sus2.length || rs2.length) { await officerCommits(me, kids(sus2, rs2), run, 5, who.officer.uid); n += sus2.length; m += rs2.length; }
+  } catch (e) { console.log('discord event cancel:', noIds(e.message || e)); }
+  let said = '';
+  if (live) {
+    try { await syncEvent(env, c, eid, { ev: null, post }); said = ' Its post says it\'s cancelled.'; } catch (e) {
+      console.log('discord event cancel:', noIds(e.message || e));
+      said = ' Its post says so within 15 minutes.';
+    }
+  }
+  evCache.list = null;
+  return { content: `Cancelled: **${md(cur.title)}**, <t:${sec(cur.start)}:F>. ${plural(n, 'sign-up')} and ${plural(m, 'soft reserve')} went with it.${said}` };
+}
+
+// ── suggestions while typing ──
+// Every answer comes at once: title, date and time from lists (no request); the event (edit, delete) from the calendar,
+// only for those discordOfficer lets in (it shows Raiders-only events' names), raced against Discord's 3 seconds.
+const evCache = { list: null, at: 0 }; // the calendar from yesterday on, for 30 seconds (this instance's own changes clear it)
+const evVerdicts = new Map();          // Discord id and server → { ok, until }: may they see it (for a minute)
+const TIMES = ['20:00', '19:00', '19:30', '20:30', '21:00', '18:00', '18:30', '21:30', '22:00'];
+async function eventChoices(env, i, user) {
+  try {
+    const sub = ((i.data && i.data.options) || [])[0] || {}, opts = sub.options || [];
+    const f = opts.find(o => o && o.focused);
+    if (!f) return [];
+    const typed = String(f.value == null ? '' : f.value).trim(), low = typed.toLowerCase(), now = Date.now();
+    if (f.name === 'title') {
+      const type = (opts.find(o => o.name === 'type') || {}).value || 'raid';
+      const list = type === 'raid' ? RAIDS.map(r => ({ name: `${r.name} · ${r.size} players`, value: r.name })) : type === 'dungeon' ? DUNGEONS.map(x => ({ name: x, value: x })) : [];
+      const own = typed.slice(0, 60);
+      return [...(own && !list.some(x => x.value.toLowerCase() === own.toLowerCase()) ? [{ name: own, value: own }] : []),
+        ...list.filter(x => x.name.toLowerCase().includes(low))].slice(0, 25);
+    }
+    if (f.name === 'date') {
+      const t = parisParts(now), out = [], p = typed ? parseDate(typed, now) : null;
+      if (p && !p.bad) out.push({ name: dayName(p), value: ymdOf(p) });
+      for (let k = 0; k < 25; k++) {
+        const x = dayAfter(t, k), name = `${['Today, ', 'Tomorrow, '][k] || ''}${dayName(x, x.y !== t.y)}`, value = ymdOf(x);
+        if (name.toLowerCase().includes(low) && !out.some(y => y.value === value)) out.push({ name, value });
+      }
+      return out.slice(0, 25);
+    }
+    if (f.name === 'time') {
+      const p = typed ? parseTime(typed) : null;
+      return [...new Set([...(p ? [hmOf(p)] : []), ...TIMES.filter(x => x.startsWith(typed))])].map(x => ({ name: x, value: x }));
+    }
+    if (f.name === 'event') return await Promise.race([eventList(env, i, user, low, now).catch(() => []), sleep(2200).then(() => [])]);
+  } catch (e) { console.log('discord event choices:', noIds((e && e.message) || e)); }
+  return [];
+}
+async function eventList(env, i, user, low, now) {
+  const did = didOf(user);
+  if (!did) return [];
+  const key = `${did}:${i.guild_id}`, v = evVerdicts.get(key);
+  let ok = v && now < v.until ? v.ok : null;
+  const fresh = !!evCache.list && now - evCache.at < 30e3;
+  if (ok === null) {
+    const c = await botCtx(env, [`dlinks/${did}`]), ol = c.more[0], why = officerWhy(env, c.cfg, i, ol);
+    const [om, evs] = await Promise.all([why ? null : c.bot.get(`${c.g}/members/${ol.uid}`), why || fresh ? null : c.bot.query(c.g, 'events', [['start', '>=', now - DAY]])]);
+    ok = !why && !officerWhy(env, c.cfg, i, ol, om);
+    if (evVerdicts.size > 200) evVerdicts.clear();
+    evVerdicts.set(key, { ok, until: now + 60e3 });
+    if (evs) Object.assign(evCache, { list: evs, at: now });
+  } else if (ok && !fresh) {
+    const { bot, g } = await botDb(env);
+    Object.assign(evCache, { list: await bot.query(g, 'events', [['start', '>=', now - DAY]]), at: now });
+  }
+  if (!ok) return [];
+  const words = low.split(/\s+/).filter(Boolean);
+  const typed = low ? parseDate(low, now) : null, day = typed && !typed.bad ? ymdOf(typed) : ''; // (a date as the date option takes it: that day's events too)
+  return (evCache.list || []).filter(e => /^[\w-]{1,60}$/.test(e.id) && typeof e.start === 'number').sort((a, b) => a.start - b.start)
+    .map(e => { const p = parisParts(e.start); return { name: `${dayName(p, false)} ${hmOf(p)} · ${clip(String(e.title || ''), 60) || 'Event'}${e.raiders ? ' · Raiders only' : ''}`, value: e.id, day: ymdOf(p) }; })
+    .filter(x => x.day === day || words.every(w => x.name.toLowerCase().includes(w))).slice(0, 25).map(({ name, value }) => ({ name, value }));
+}
+
 // ── The posts ──
 // The line-up, as the site works it out (app.js lineup), from the sign-ups.
 function lineupOf(ev, sus) {
@@ -2110,10 +3096,13 @@ const cancelledPost = post => ({
 });
 const digest = async s => b64url(await crypto.subtle.digest('SHA-1', enc(s)));
 
-// Post an event, or bring its post up to date. Returns { ev, sus } (sus null when nothing was read), or null when the
-// event is gone. dposts/{eid}: { msg, hook, start, at, hash, open, role, gone, r1, r2, rm }. The post goes in the
-// channel hookOf gives: when that changes (the event became Raiders only, or for everyone), it moves there.
-async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
+// Post an event, or bring its post up to date. Returns { ev, sus } (sus null when nothing was read; msg and hook: its
+// post's message and webhook, when it has one; posted: posted just now; away: another run is moving it), or null when
+// the event is gone.
+// dposts/{eid}: { msg, hook, start, at, hash, open, role, gone, r1, r2, rm }. The post goes in the channel hookOf gives:
+// when that changes (the event became Raiders only, or for everyone), it moves there. sus: its sign-ups, when the caller
+// has them already; c.run: a budget that counts its Discord calls (/bisbound-event's, whose c.bot counts the rest).
+async function syncEvent(env, c, eid, { ev, post, quiet = false, sus: given = null } = {}) {
   const { bot, g, cfg } = c;
   if (!cfg.on || !(c.hook || c.rhook)) return ev ? { ev, sus: null } : null;
   const path = `dposts/${eid}`;
@@ -2126,17 +3115,27 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   if (ev && live && (!hook || live.id !== hook.id)) {
     // in the wrong channel: the post and its reminders go (a Raiders-only event never stays where everyone sees it)
     for (const id of [post.msg, ...(Array.isArray(post.rm) ? post.rm : [])]) {
-      const r = await dapi(env, 'DELETE', hookUrl(live, id), undefined, false);
+      const r = await dapi(env, 'DELETE', hookUrl(live, id), undefined, false, c.run);
       if (!r.ok && r.status !== 404) throw new Error(`move ${r.status} ${(await r.text()).slice(0, 200)}`);
     }
-    await bot.del(`${g}/${path}`);
+    // only the dposts read (once more if only a redraw changed it): one gone or for another message is another run's,
+    // which moved the post already (so it isn't posted twice)
+    if (post.ut) {
+      for (let p = post, k = 0; ; k++) {
+        try { await bot.commit([{ del: `${g}/${path}`, ut: p.ut }]); break; } catch (e) {
+          if (!changedSince(e)) throw e;
+          p = k ? null : await bot.get(`${g}/${path}`);
+          if (!p || !p.ut || p.msg !== post.msg || p.hook !== post.hook) return { ev, sus: null, away: true };
+        }
+      }
+    } else await bot.del(`${g}/${path}`);
     post = null;
   }
   if (!hook) return ev ? { ev, sus: null } : null; // a Raiders-only event without a Raider channel: not posted
   const mine = post && post.msg && post.hook === hook.id && !post.gone;
   if (!ev) { // cancelled: the post says so
     if (mine) {
-      const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...cancelledPost(post), allowed_mentions: { parse: [] } }, false);
+      const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...cancelledPost(post), allowed_mentions: { parse: [] } }, false, c.run);
       if (!r.ok && r.status !== 404) throw new Error(`edit ${r.status} ${(await r.text()).slice(0, 200)}`);
       await bot.set(`${g}/${path}`, { gone: true, upd: now, dirty: false }, { merge: true });
     }
@@ -2144,7 +3143,7 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   }
   if (post && post.gone && post.hook === hook.id) return { ev, sus: null }; // deleted in Discord: left alone
   if (!mine && (now > evEnd(ev) || ev.start - now > POST_AHEAD)) return { ev, sus: null }; // not (yet) posted
-  const sus = ev.signup ? await bot.query(g, 'signups', [['eid', '==', eid]]) : [];
+  const sus = ev.signup ? given || await bot.query(g, 'signups', [['eid', '==', eid]]) : [];
   const raiderPost = !!c.rhook && hook.id === c.rhook.id;
   const role = mine ? post.role || '' : (!quiet && (raiderPost ? cfg.rrole : cfg.role)) || ''; // the Raider channel has its own ping
   const msg = postOf(ev, sus, eid, cfg, role, now);
@@ -2153,9 +3152,9 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   if (mine) {
     if (post.hash === hash) { // unchanged (one marked dirty is done too)
       if (post.dirty) await bot.set(`${g}/${path}`, { dirty: false }, { merge: true });
-      return { ev, sus };
+      return { ev, sus, msg: post.msg, hook };
     }
-    const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...msg, allowed_mentions: { parse: [] } }, false);
+    const r = await dapi(env, 'PATCH', hookUrl(hook, post.msg), { ...msg, allowed_mentions: { parse: [] } }, false, c.run);
     if (r.status === 404) { // the post (or the webhook) was deleted in Discord
       const why = await r.json().catch(() => ({}));
       if (why.code === 10015) await bot.del(`${g}/bot/${raiderPost ? 'rhook' : 'hook'}`); // the webhook: nothing posts there until /bisbound-setup again
@@ -2164,14 +3163,14 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
     }
     if (!r.ok) throw new Error(`edit ${r.status} ${(await r.text()).slice(0, 200)}`);
     await bot.set(`${g}/${path}`, { hash, open, start: ev.start, upd: now, dirty: false }, { merge: true });
-    return { ev, sus };
+    return { ev, sus, msg: post.msg, hook };
   }
   // a new post: claim it first, so two runs at once don't both post it
   if (!post) { if (!(await bot.create(g, 'dposts', eid, { at: now, start: ev.start, msg: '', hook: hook.id }))) return { ev, sus }; }
   else if (!post.msg && post.hook === hook.id && now - (post.at || 0) < 60e3) return { ev, sus }; // being posted right now
   const r = await dapi(env, 'POST', `${hookUrl(hook)}?wait=true`, {
     ...msg, username: 'BiSbound', avatar_url: `${SITE}icon-192.png`, allowed_mentions: { parse: [], roles: role ? [role] : [] },
-  }, false);
+  }, false, c.run);
   if (!r.ok) {
     const text = (await r.text()).slice(0, 200);
     await bot.del(`${g}/${path}`).catch(() => {});
@@ -2180,7 +3179,7 @@ async function syncEvent(env, c, eid, { ev, post, quiet = false } = {}) {
   }
   const m = await r.json();
   await bot.set(`${g}/${path}`, { msg: m.id, hook: hook.id, start: ev.start, at: now, upd: now, hash, open, role, gone: false, r1: 0, r2: 0, rm: [], dirty: false });
-  return { ev, sus, posted: true };
+  return { ev, sus, posted: true, msg: m.id, hook };
 }
 
 // Every event from yesterday on: post the new ones, redraw when sign-ups close, cancel the gone ones, remind.
@@ -2374,6 +3373,7 @@ async function register(env) {
         { type: 5, name: 'officers', description: 'Make this the officers\' channel: requests to sign up without BiSbound come here (turns that on)' },
       ],
     },
+    eventCmd(), // /bisbound-event (Events from Discord)
   ];
   const r = await dapi(env, 'PUT', `/applications/${app}/commands`, cmds);
   if (!r.ok) return out(502, `<p>Discord didn't take the commands (${r.status}). Check DISCORD_APP_ID and DISCORD_BOT_TOKEN.</p>`);
@@ -2406,7 +3406,8 @@ async function register(env) {
   const left = want.length - Object.keys(emoji).length;
   const note = left ? ` ${left} still to add${stop ? ` (${stop})` : ''}: open this page again in a minute.` : stop ? ` (${stop})` : '';
   const invite = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(app)}&scope=bot+applications.commands&permissions=536871936`;
-  return out(200, `<h1>BiSbound on Discord</h1><p>Commands registered: <b>/${CMD_ME}</b> and <b>/${CMD_SETUP}</b>. Class and spec icons: ${Object.keys(emoji).length} of ${want.length}.${note}</p>
+  return out(200, `<h1>BiSbound on Discord</h1><p>Commands registered: <b>/${CMD_ME}</b>, <b>/${CMD_SETUP}</b> and <b>/${CMD_EVENT}</b>. Class and spec icons: ${Object.keys(emoji).length} of ${want.length}.${note}</p>
 <p>Next: <a href="${invite}">add the bot to your Discord server</a> (it asks for View Channels and Manage Webhooks). Then type <b>/${CMD_SETUP}</b> in the channel for events.</p>
-<p>For players without a BiSbound account: type <b>/${CMD_SETUP} officers:True</b> in a private officers' channel. Their requests to sign up from Discord come there, with Let in / Decline buttons.</p>`);
+<p>For players without a BiSbound account: type <b>/${CMD_SETUP} officers:True</b> in a private officers' channel. Their requests to sign up from Discord come there, with Let in / Decline buttons.</p>
+<p><b>/${CMD_EVENT}</b>: officers, the guild leader and the webmaster add, change and cancel calendar events. Discord shows it to members with Manage Events; to let your officer role use it without that, go to Server Settings → Integrations → BiSbound.</p>`);
 }
