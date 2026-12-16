@@ -80,8 +80,15 @@ HORDE_FACTIONS = {510, 729, 889, 76, 81, 68, 530, 911}
 ALLIANCE_FACTIONS = {509, 730, 890, 72, 47, 69, 54}
 HORDE_WORDS = re.compile(r'orgrimmar|thunder bluff|undercity|darkspear|frostwolf|defiler|outrider|high warlord|^raider |\bhorde\b')
 ALLIANCE_WORDS = re.compile(r'ironforge|stormwind|darnassus|gnomeregan|stormpike|silverwing|highlander|arathor|theramore|^sentinel\'s|grand marshal|\balliance\b')
-RANK_VALUE = {'BiS': 5, 'Great': 4, 'Good': 3, 'Option': 2, 'Situational': 1}
+RANK_VALUE = {'BiS': 5, 'Great': 4, 'Good': 3, 'Option': 2, 'Pre-raid': 1.5, 'Situational': 1}  # data.js RANKS
 PRE_RAID = re.compile(r'pre[- ]?raid', re.I)  # a guide tab or gear set for pre-raid gear
+# The Warlock guides' rank column: a grade (BiS, Great, Good, Optional: within 0.1%, 0.4%, 0.8%, 1.5% of the Raid BiS
+# item; "Pre-raid": a pre-raid pick more than 1.5% behind, kept to show what you upgrade from, the 'Pre-raid' rank), then
+# [small] tags: "Raid BiS", "Pre-raid Technical" (the best item without raid drops, whatever it takes), "Pre-raid
+# Realistic" (the best for the effort), "Pre-raid BiS" (both are this item), or "Behind in the full Raid BiS gear" (BiS
+# on its own but not in the Raid BiS gear, so Great).
+PRE_MARK = re.compile(r'pre[- ]?raid\s+(?:technical|bis)\b', re.I)  # the guide's pre-raid BiS: see main
+BEHIND = re.compile(r'\[small\]((?:(?!\[/small\]).)*?\bbehind\b(?:(?!\[/small\]).)*)\[/small\]', re.I | re.S)
 # Raids whose Wowhead tooltip says "Type: Zone": Onyxia's Lair, Molten Core, Blackwing Lair, Zul'Gurub, the two Ahn'Qiraj
 # raids and Naxxramas.
 RAID_ZONES = {2159, 2717, 2677, 1977, 3429, 3428, 3456}
@@ -202,7 +209,7 @@ def ids(tag, s):
 
 
 def norm_rank(raw):
-    t = strip(raw).lower()
+    t = strip(BEHIND.sub(' ', raw)).lower()  # "Great [small]Behind in the full Raid BiS gear[/small]" is Great
     t = t.replace('bis', 'bis ').strip()
     if re.search(r'\bnear bis\b', t): return 'Great'
     if re.search(r'\bbis\b|best in slot', t): return 'BiS'
@@ -212,11 +219,17 @@ def norm_rank(raw):
     if re.search(r'option|okay|decent|replace', t): return 'Option'
     # Balance Druid's guide ends a slot's table with "BoE/Craftable" rows, below its "Good Alternative" ones
     if re.search(r'\bboe\b|craftable', t): return 'Option'
+    # the Warlock guides' "Pre-raid" grade, below Optional: "Pre-raid [small]Pre-raid Realistic[/small]"
+    if re.match(r'pre[- ]?raid\b', t): return 'Pre-raid'
     return None
 
 
 def rank_note(raw):
+    behind = BEHIND.search(raw)
+    if behind: return strip(behind.group(1))[:40]  # "Behind in the full Raid BiS gear", BiS and all
     t = strip(raw)
+    if norm_rank(raw) == 'Pre-raid':  # the rank says Pre-raid: "Pre-raid [small]Pre-raid Realistic[/small]" is Realistic
+        t = re.sub(r'^(?:pre[- ]?raid\b\s*)+', '', t, flags=re.I)
     t = re.sub(r'^(near\s+bis|alternative\s+bis|bis|great|good|optional|options|option|okay|decent|situational)\b[\s:-]*', '', t, flags=re.I)
     t = re.sub(r'\b(bis|great|good|optional|option)\b', '', t, flags=re.I).strip(' -()')
     return t[:40]
@@ -475,7 +488,7 @@ def main():
     for key in GUIDES:
         md, updated = guide_markup(key)
         rows_out, enchants = [], {}
-        for section, ench, head, rows, tab, base in tables(md):
+        for tbl, (section, ench, head, rows, tab, base) in enumerate(tables(md)):
             sslot = section_slot(section)
             if ench and sslot:
                 enchants.setdefault(sslot, ench)
@@ -484,6 +497,10 @@ def main():
                 if len(r) <= max(ri, ii): continue
                 rank = norm_rank(r[ri])
                 if not rank: continue
+                # the grade alone, without the [small] tags (the rank of "Great [small]Pre-raid BiS[/small]" is BiS), and
+                # whether a tag calls it the guide's pre-raid BiS
+                grade = RANK_VALUE[norm_rank(r[ri].split('[small]')[0]) or rank]
+                mark = bool(PRE_MARK.search(strip(r[ri])))
                 src = parse_source(r[si]) if si is not None and si < len(r) else {'k': 'other'}
                 rfac = faction_of(r[ri])
                 cell = split_items(r[ii])
@@ -493,6 +510,7 @@ def main():
                 for iid, ifac in cell:
                     rows_out.append({'id': iid, 'sec': section, 'sslot': sslot, 'r': rank, 'note': rank_note(r[ri]), 'tab': tab, 'base': base,
                                      'cell': [j for j, _ in cell if j != iid],  # the other items of this cell
+                                     'tbl': tbl, 'grade': grade, 'mark': mark,
                                      'src': src, 'fac': ifac or rfac or src.get('fac')})
                     item_ids.add(iid)
                 if src.get('npc'): npc_ids.add(src['npc'])
@@ -629,14 +647,22 @@ def main():
         # raid gear: drops in a raid, or comes from somewhere Wowhead doesn't know yet. In a guide that ranks for raiding
         # those are the new Phase items (pre-raid gear is long documented), so they stay off the pre-raid list.
         is_raid = lambda r: raid_drop(r) or r['src']['k'] == 'other'
+        # the items the rank column calls the best without raid drops ("Pre-raid Technical", "Pre-raid BiS") are BiS on the
+        # pre-raid list, and so is anything their table grades above them that isn't a raid drop: a craft that needs raid
+        # materials (the Demonheart pieces), or a world drop the guide rates a little higher. The raid list keeps the grades.
+        def pre_best(rows):
+            low = {}
+            for r in rows:
+                if r['mark']: low[r['tbl']] = min(low.get(r['tbl'], 9), r['grade'])
+            return [dict(r, r='BiS') if r['mark'] or r['grade'] > low.get(r['tbl'], 9) else r for r in rows]
         if sum(1 for r in rows if raid_drop(r)) < 3:
-            out[key]['items'] = build_list(key, rows)
+            out[key]['items'] = build_list(key, pre_best(rows))
             continue
         # guide tabs around the ranked tables: the ones with raid drops are the raid list, the others pre-raid
         tabs = {r['tab'] for r in rows if r['tab']}
         raid_tabs = {t for t in tabs if not PRE_RAID.search(t) and sum(1 for r in rows if r['tab'] == t and raid_drop(r)) >= 3}
         raid_rows = [r for r in rows if not raid_tabs or not r['tab'] or r['tab'] in raid_tabs]
-        pre_rows = [dict(r) for r in rows if not (r['tab'] in raid_tabs or is_raid(r))]  # copies: their ranks change below
+        pre_rows = [dict(r) for r in pre_best(rows) if not (r['tab'] in raid_tabs or is_raid(r))]  # copies: their ranks change below
         # the guide's pre-raid sets: the first is the pre-raid BiS; the others ("Low Effort") name the items they use
         if pre_sets:
             best_ids = {i for i, _ in pre_sets[0][1]}
@@ -660,7 +686,7 @@ def main():
                 if i not in listed:
                     listed.add(i)
                     pre_rows.append({'id': i, 'sec': '', 'sslot': None, 'r': 'BiS', 'note': '', 'tab': None, 'base': None,
-                                     'src': parse_source(src), 'fac': None, 'cell': []})
+                                     'src': parse_source(src), 'fac': None, 'cell': [], 'tbl': None, 'grade': 5, 'mark': False})
             for n, its in pre_sets[1:]:
                 tag = re.sub(r'^\s*pre[- ]?raid\s*', '', n, flags=re.I).strip() or n
                 for r in pre_rows:

@@ -257,6 +257,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--g
 .r-great { color: var(--q4); }
 .r-good { color: var(--q3); }
 .r-option { color: var(--q2); }
+.r-pre { color: var(--q1); }
 .r-sit { color: var(--q0); }
 .chip {
   display: inline-block; padding: 0 0.4375rem; border-radius: 0.5625rem;
@@ -618,7 +619,7 @@ footer.foot dd { margin: 0; line-height: 1.4; color: #a39883; }
 /* the slots once you've synced: the guide's grade for what you wear, and an enchant mark */
 .dgrade { font-style: normal; font-size: 0.625rem; letter-spacing: .03em; }
 .dgrade.r-bis { color: var(--q5); } .dgrade.r-great { color: var(--q4); } .dgrade.r-good { color: var(--q3); }
-.dgrade.r-option, .dgrade.r-sit { color: var(--q2); } .dgrade.off { color: #6f6656; text-transform: none; letter-spacing: 0; font-family: 'Alegreya', serif; font-weight: 500; }
+.dgrade.r-option, .dgrade.r-pre, .dgrade.r-sit { color: var(--q2); } .dgrade.off { color: #6f6656; text-transform: none; letter-spacing: 0; font-family: 'Alegreya', serif; font-weight: 500; }
 .dench { font-style: normal; color: #7fd4ff; }
 .legend .lnote { flex-basis: 100%; font-style: italic; color: var(--muted); }
 .wornnote a { text-decoration: none; }

@@ -12,6 +12,9 @@ const RANKS = {
   Great:       { v: 4, label: 'Great',       cls: 'r-great' },
   Good:        { v: 3, label: 'Good',        cls: 'r-good' },
   Option:      { v: 2, label: 'Option',      cls: 'r-option' },
+  // the Warlock guides' grade below Optional: a pre-raid pick more than 1.5% behind the raid gear, kept to show what you
+  // upgrade from (only the guides give it: the rank picker for your own items leaves it out)
+  'Pre-raid':  { v: 1.5, label: 'Pre-raid',   cls: 'r-pre', guide: true },
   Situational: { v: 1, label: 'Situational', cls: 'r-sit' },
 };
 

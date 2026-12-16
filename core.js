@@ -36,7 +36,7 @@ const CORE = (() => {
   function defaultWeapon(cls, spec) {
     if (CLASSES[cls].no2h) return '1h';
     const items = (SPECS[`${cls}-${spec}`] || { items: [] }).items;
-    const best = k => Math.max(0, ...items.filter(i => i.slot === k).map(i => RANKS[i.r].v));
+    const best = k => Math.max(0, ...items.filter(i => i.slot === k).map(i => (RANKS[i.r] || RANKS.Option).v));
     if (!items.some(i => i.slot === 'twohand')) return '1h';
     return best('twohand') >= best('mainhand') ? '2h' : '1h';
   }

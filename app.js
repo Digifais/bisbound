@@ -834,7 +834,7 @@
           <label class="full">Item<input type="text" name="name" required maxlength="200" autocomplete="off" spellcheck="false" data-ifind placeholder="Type a name, or paste a Wowhead link"></label>
           <div class="full ifind" data-ifind-out></div>
           <input type="hidden" name="wh"><input type="hidden" name="q"><input type="hidden" name="icon"><input type="hidden" name="autoinst"><input type="hidden" name="autoboss">
-          <label>Rank<select name="r">${Object.keys(RANKS).map(r => `<option ${r === 'BiS' ? 'selected' : ''}>${r}</option>`).join('')}</select></label>
+          <label>Rank<select name="r">${Object.keys(RANKS).filter(r => !RANKS[r].guide).map(r => `<option ${r === 'BiS' ? 'selected' : ''}>${r}</option>`).join('')}</select></label>
           <label>Where (dungeon / raid)<input type="text" name="instName" maxlength="40" placeholder="e.g. Molten Core"></label>
           <label>Boss<input type="text" name="bossName" maxlength="40" placeholder="e.g. Baron Geddon"></label>
           <input type="hidden" name="slot" value="${inf.key}">
