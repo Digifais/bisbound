@@ -2464,11 +2464,31 @@
     const r = rankName(m);
     return (r ? `<span class="chip grank" title="Their rank in the guild in the game">${esc(r)}</span>` : statusChip(m.status)) + (isDiscordOnly(m) ? ` ${DISCORD_CHIP}` : '');
   };
-  // A Discord-only player's characters on the roster: names and classes only (no card, so no BiS bar and no page)
+  // The spec each of a Discord-only player's characters has in their sign-up for the latest event (by its start) among the
+  // sign-ups this viewer can read (not Raiders-only ones for a non-Raider), with the character's class as let in (a sign-up
+  // from before it was let in again with another class doesn't count): { <character id>: { spec, e } }. Absent doesn't
+  // count: the bot asks no spec for it.
+  function discordSpecs(m) {
+    const ev = new Map(G.events.map(e => [e.id, e])), cls = new Map(discordChars(m).map(c => [c.id, c.c])), out = {};
+    for (const s of G.signups) {
+      const e = s.uid === m.uid && s.status !== 'no' && s.cls === cls.get(s.charId) && ev.get(s.eid);
+      if (!e || !SPECS[`${s.cls}-${s.spec}`]) continue;
+      if (!out[s.charId] || e.start > out[s.charId].e.start) out[s.charId] = { spec: s.spec, e };
+    }
+    return out;
+  }
+  // A Discord-only player's characters on the roster: name, class, and the spec of their latest sign-up (no card, so no
+  // BiS bar and no page)
   function discordRosterChars(m) {
-    const on = onRosterNow(m);
-    return discordChars(m).map(c => `<div class="mchar">${CLASSES[c.c] ? `<img src="${ICON('classicon_' + c.c, 'small')}" alt="">` : '<span></span>'}
-        <span class="mname" style="color:${classColor(c.c)}">${esc(c.n)}</span> <span class="muted">${esc((CLASSES[c.c] || {}).name || '')}${c.gone && on ? ' · not on the roster' : ''}</span></div>`).join('')
+    const on = onRosterNow(m), sp = discordSpecs(m);
+    return discordChars(m).map(c => {
+      const s = sp[c.id] || null, cls = esc((CLASSES[c.c] || {}).name || '');
+      const img = s ? ICON(specIcon(c.c, s.spec), 'small') : CLASSES[c.c] ? ICON('classicon_' + c.c, 'small') : '';
+      const what = s ? `<span title="${esc(`From their sign-up for ${s.e.title}, ${fmtDay(s.e.start)}`)}">${esc(specLabel(c.c, s.spec))} ${cls}</span>`
+        : `${cls}${cls ? ' · ' : ''}<span title="The spec comes from their latest sign-up with this character that you can see (Absent doesn't count)">spec unknown</span>`;
+      return `<div class="mchar">${img ? `<img src="${img}" alt="">` : '<span></span>'}
+        <span class="mname" style="color:${classColor(c.c)}">${esc(c.n)}</span> <span class="muted">${what}${c.gone && on ? ' · not on the roster' : ''}</span></div>`;
+    }).join('')
       + `<div class="mupd muted">Signs up through Discord${!on ? ' · not on the guild roster right now' : m.raid === true ? ' · Raider rank on the guild roster' : ''}</div>`;
   }
   function renderRoster() {
