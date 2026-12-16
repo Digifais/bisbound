@@ -90,6 +90,7 @@ def main():
     meta_changed = sorted(i for i, m in new_m['item'].items() if i in old_m['item'] and old_m['item'][i] != m)
     other_meta = any(new_m.get(k) != old_m.get(k) for k in ('npc', 'zone', 'quest', 'spell', 'currency'))
     problems = [l.lstrip('! ') for l in log if l.startswith('!')]
+    checks = [l[2:] for l in log if l.startswith('? ')]  # build-gear.py: what in a guide looks like a mistake
 
     report = []
     if broken:
@@ -107,6 +108,9 @@ def main():
     if problems:
         report.append('### Not on the lists\nThe build skipped these (usually an item Wowhead has no page for yet):\n\n'
                       + '\n'.join('- ' + p for p in problems))
+    if checks:
+        report.append('### Check the guide\nThese look like a mistake in the guide\'s markup (such as a table row the build '
+                      'can\'t read), so the item may be missing from a list:\n\n' + '\n'.join('- ' + c for c in checks))
     open(out, 'w', encoding='utf-8').write('\n\n'.join(report) + '\n')
 
     changed = not broken and bool(sections or meta_changed or other_meta)

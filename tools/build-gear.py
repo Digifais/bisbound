@@ -81,6 +81,7 @@ ALLIANCE_FACTIONS = {509, 730, 890, 72, 47, 69, 54}
 HORDE_WORDS = re.compile(r'orgrimmar|thunder bluff|undercity|darkspear|frostwolf|defiler|outrider|high warlord|^raider |\bhorde\b')
 ALLIANCE_WORDS = re.compile(r'ironforge|stormwind|darnassus|gnomeregan|stormpike|silverwing|highlander|arathor|theramore|^sentinel\'s|grand marshal|\balliance\b')
 RANK_VALUE = {'BiS': 5, 'Great': 4, 'Good': 3, 'Option': 2, 'Situational': 1}
+PRE_RAID = re.compile(r'pre[- ]?raid', re.I)  # a guide tab or gear set for pre-raid gear
 # Raids whose Wowhead tooltip says "Type: Zone": Onyxia's Lair, Molten Core, Blackwing Lair, Zul'Gurub, the two Ahn'Qiraj
 # raids and Naxxramas.
 RAID_ZONES = {2159, 2717, 2677, 1977, 3429, 3428, 3456}
@@ -122,12 +123,27 @@ def guide_markup(key):
     return best, (updated.group(1)[:10] if updated else '')
 
 
-def gear_sets(md):
-    """The gear sets at the top of a guide ([tabs name=gear-sets]: "Phase 1 BiS", "Pre-Raid Best Options"…), each a
-    Slot / Name / Source table: [(tab name, [(item id, source cell)])]."""
-    i = md.find('[tabs name=gear-sets]')
-    if i < 0:
-        return []
+def table_rows(body, with_attrs=False):
+    """A [table]'s rows, each the list of its [td] cells. A row ends at [/tr]; its [tr] may be missing, which Wowhead's
+    own page forgives (Shadow Priest's Head table has had Spellweaver's Turban that way since 11 December). Rows whose
+    [tr] has attributes ([tr=header …]) only count with with_attrs."""
+    rows = []
+    for chunk in body.split('[/tr]'):
+        starts = list(re.finditer(r'\[tr(?=[\]\s=])([^\]]*)\]', chunk))
+        ends = [s.start() for s in starts[1:]] + [len(chunk)]
+        pieces = [('', chunk[:starts[0].start()] if starts else chunk)] + [(s.group(1).strip(), chunk[s.end():e]) for s, e in zip(starts, ends)]
+        for attrs, text in pieces:
+            if attrs and not with_attrs:
+                continue
+            cells = re.findall(r'\[td[^\]]*\](.*?)\[/td\]', text, flags=re.S)
+            if cells:
+                rows.append(cells)
+    return rows
+
+
+def tab_sets(md, i):
+    """The tabs of the [tabs] block that starts at md[i]: [(tab name, [(item id, source cell)])], the items from the
+    tab's Slot / Name / Source table (none without one)."""
     spans, depth, cur = [], 0, None
     for m in re.finditer(r'\[(/?)(tabs?)\b([^\]]*)\]', md[i:]):
         close, tag, attrs = m.groups()
@@ -145,10 +161,10 @@ def gear_sets(md):
     for name, chunk in spans:
         items = []
         for tb in re.findall(r'\[table[^\]]*\](.*?)\[/table\]', chunk, flags=re.S):
-            rows = [re.findall(r'\[td[^\]]*\](.*?)\[/td\]', r, flags=re.S) for r in re.findall(r'\[tr[^\]]*\](.*?)\[/tr\]', tb, flags=re.S)]
+            rows = table_rows(tb, with_attrs=True)
             head = [strip(c).lower() for c in rows[0]] if rows else []
-            if 'slot' not in head or not ({'name', 'item'} & set(head)):
-                continue  # the Enchants table
+            if head[:1] != ['slot'] or not ({'name', 'item'} & set(head)):
+                continue  # the Enchants table, or a raid's loot (Item / Slot / Boss…)
             ni = head.index('name') if 'name' in head else head.index('item')
             si = head.index('source') if 'source' in head else None
             for r in rows[1:]:
@@ -157,6 +173,22 @@ def gear_sets(md):
             break
         out.append((name, items))
     return out
+
+
+def gear_sets(md):
+    """The gear sets at the top of a guide ("Phase 1 BiS", "Pre-Raid Best Options"…): ([(tab name, [(item id, source
+    cell)])], named). named: the block is [tabs name=gear-sets] (Restoration Druid's guide), whose set names may name
+    the raid list's phase. Other guides call the block something else ("BiS Gear" in Shadow Priest's): then it's the
+    first [tabs] block with two or more tabs that hold a Slot / Name / Source table (a block with one such tab is a
+    single set's Gear / Enchants, not a choice of sets), and only its pre-raid sets count (see main)."""
+    i = md.find('[tabs name=gear-sets]')
+    if i >= 0:
+        return tab_sets(md, i), True
+    for m in re.finditer(r'\[tabs\b[^\]]*\]', md):
+        sets = tab_sets(md, m.start())
+        if sum(1 for _, items in sets if items) >= 2:
+            return sets, False
+    return [], False
 
 
 def strip(s):
@@ -178,6 +210,8 @@ def norm_rank(raw):
     if 'good' in t: return 'Good'
     if 'situational' in t: return 'Situational'
     if re.search(r'option|okay|decent|replace', t): return 'Option'
+    # Balance Druid's guide ends a slot's table with "BoE/Craftable" rows, below its "Good Alternative" ones
+    if re.search(r'\bboe\b|craftable', t): return 'Option'
     return None
 
 
@@ -388,7 +422,7 @@ def tables(md):
                 ench += [('item', i) for i in ids('item', q)] + [('spell', i) for i in ids('spell', q)]
         for attrs, tb in re.findall(r'\[table([^\]]*)\](.*?)\[/table\]', part, flags=re.S):
             tab = re.search(r'tab="([^"]*)"', attrs)
-            rows = [re.findall(r'\[td[^\]]*\](.*?)\[/td\]', r, flags=re.S) for r in re.findall(r'\[tr\](.*?)\[/tr\]', tb, flags=re.S)]
+            rows = table_rows(tb)
             if not rows: continue
             head = [strip(c).lower() for c in rows[0]]
             if 'rank' not in head or 'item' not in head:
@@ -458,6 +492,7 @@ def main():
                         if ifac: pair_fac[iid] = ifac if pair_fac.get(iid, ifac) == ifac else ''  # '' = guides disagree
                 for iid, ifac in cell:
                     rows_out.append({'id': iid, 'sec': section, 'sslot': sslot, 'r': rank, 'note': rank_note(r[ri]), 'tab': tab, 'base': base,
+                                     'cell': [j for j, _ in cell if j != iid],  # the other items of this cell
                                      'src': src, 'fac': ifac or rfac or src.get('fac')})
                     item_ids.add(iid)
                 if src.get('npc'): npc_ids.add(src['npc'])
@@ -468,7 +503,7 @@ def main():
                 if src.get('item'): item_ids.add(src['item'])
         for slot, lst in enchants.items():
             for kind, i in lst: ench_ids[kind].add(i)
-        raw[key] = (rows_out, enchants, updated, gear_sets(md))
+        raw[key] = (rows_out, enchants, updated) + gear_sets(md)
         print(f'{key:22} rows={len(rows_out):3}', file=sys.stderr)
 
     print(f'items={len(item_ids)} npcs={len(npc_ids)} quests={len(quest_ids)}', file=sys.stderr)
@@ -568,16 +603,28 @@ def main():
         z = src.get('zone') or (meta['npc'].get(src['npc'], {}).get('z') if src.get('npc') else None)
         return meta['zone'].get(z, {}).get('t') == 'Raid'
 
-    PRE_RAID = re.compile(r'pre[- ]?raid', re.I)
-
-    for key, (rows, enchants, updated, sets) in raw.items():
+    checks = []  # for the guide check's report: what in a guide looks like a mistake
+    for key, (rows, enchants, updated, sets, named) in raw.items():
         cls, label, role, path = GUIDES[key]
+        # An item in one of the guide's pre-raid gear sets but in none of its ranked tables: usually a table row Wowhead's
+        # markup lost (a missing [tr] cost Shadow Priest's Spellweaver's Turban on 11 December), so worth a look. (A raid
+        # set can be ahead of the tables: a guide that doesn't rank raid drops yet may already show its raid BiS.)
+        in_rows, unranked = {r['id'] for r in rows}, {}
+        for n, its in (x for x in sets if PRE_RAID.search(x[0])):
+            for i, _ in its:
+                if i not in in_rows and n not in unranked.setdefault(i, []): unranked[i].append(n)
+        for i, ns in unranked.items():
+            item = (meta['item'].get(i) or {}).get('n') or 'item %d' % i
+            checks.append('%s %s: %s is in the guide\'s gear set%s %s but in none of its ranked tables'
+                          % (label, cls.title(), item, 's' if len(ns) > 1 else '', ' and '.join('"%s"' % n for n in ns)))
         out[key] = {'cls': cls, 'spec': label, 'role': role, 'guide': WH + path, 'updated': updated, 'items': [],
                     'enchants': {s: [[k, i] for k, i in lst] for s, lst in enchants.items()}}
         # A guide whose ranked tables have raid drops ranks for raiding (Restoration Druid since Phase 1: Onyxia, Hyjal
         # Summit and the pre-raid pieces in one table per slot). That ranking becomes the raid list, and the pre-raid list
         # is the same tables without the raid gear. Guides without raid drops keep one list, all tabs merged, as before.
-        raid_sets = [(n, its) for n, its in sets if not PRE_RAID.search(n)]
+        # raid sets name the raid list's phase (its key: 'p1'…) only in a gear-sets block: a key that changes moves everyone
+        # on that list back to the pre-raid list (core.js listOf), so a guide's other blocks don't get to change it
+        raid_sets = [(n, its) for n, its in sets if not PRE_RAID.search(n)] if named else []
         pre_sets = [(n, its) for n, its in sets if PRE_RAID.search(n)]
         # raid gear: drops in a raid, or comes from somewhere Wowhead doesn't know yet. In a guide that ranks for raiding
         # those are the new Phase items (pre-raid gear is long documented), so they stay off the pre-raid list.
@@ -593,15 +640,27 @@ def main():
         # the guide's pre-raid sets: the first is the pre-raid BiS; the others ("Low Effort") name the items they use
         if pre_sets:
             best_ids = {i for i, _ in pre_sets[0][1]}
+            # a set names one faction's item where the guide's row has both (Eye of Orgrimmar / Songstone of Ironforge)
+            fac = lambda r: r['fac'] or pair_fac.get(r['id']) or (meta['item'].get(r['id']) or {}).get('f')
+            facs = {r['id']: fac(r) for r in pre_rows}
+            best_ids |= {j for r in pre_rows if r['id'] in best_ids and facs[r['id']]
+                         for j in r['cell'] if facs.get(j) and facs[j] != facs[r['id']]}
             listed = {r['id'] for r in pre_rows}
+            # an item on several rows of a slot's table (a "Good Alternative" and a "Pre-BiS" one): only its best rows
+            # become BiS, so the list keeps that row's note and source
+            top = {}
             for r in pre_rows:
                 if r['id'] in best_ids:
+                    k = (r['id'], r['sslot'])
+                    top[k] = max(top.get(k, 0), RANK_VALUE[r['r']])
+            for r in pre_rows:
+                if r['id'] in best_ids and RANK_VALUE[r['r']] == top[(r['id'], r['sslot'])]:
                     r['r'] = 'BiS'
             for i, src in pre_sets[0][1]:
                 if i not in listed:
                     listed.add(i)
                     pre_rows.append({'id': i, 'sec': '', 'sslot': None, 'r': 'BiS', 'note': '', 'tab': None, 'base': None,
-                                     'src': parse_source(src), 'fac': None})
+                                     'src': parse_source(src), 'fac': None, 'cell': []})
             for n, its in pre_sets[1:]:
                 tag = re.sub(r'^\s*pre[- ]?raid\s*', '', n, flags=re.I).strip() or n
                 for r in pre_rows:
@@ -622,6 +681,7 @@ def main():
         f.write('/* Generated by tools/build-gear.py: names, icons, slots and zones from Wowhead. */\n')
         f.write('const META = ' + json.dumps(meta, separators=(',', ':'), ensure_ascii=False) + ';\n')
     for p in problems: print('!', p, file=sys.stderr)
+    for c in checks: print('?', c, file=sys.stderr)
     print(f'wrote gear.js ({os.path.getsize(os.path.join(ROOT, "gear.js")) // 1024} KB) and meta.js ({os.path.getsize(os.path.join(ROOT, "meta.js")) // 1024} KB)', file=sys.stderr)
 
 
