@@ -896,13 +896,34 @@ def main():
                 e['note'] = ' / '.join(top_tabs)
         return list(best.values())
 
+    loot = raid_loot()
+    loot_ids = {it.get('id') for it in loot.get('items', [])}  # the raids' drops
+    loot_raids = {r.get('key') for r in loot.get('raids', []) if r.get('zone')}
+    loot_drop = {it['id']: it for it in loot.get('items', []) if it.get('id') and it.get('r') in loot_raids}
+
     def raid_drop(row):
         src = row['src']
         z = src.get('zone') or (meta['npc'].get(src['npc'], {}).get('z') if src.get('npc') else None)
-        return meta['zone'].get(z, {}).get('t') == 'Raid'
+        if meta['zone'].get(z, {}).get('t') == 'Raid': return True
+        # The raids' loot (loot.js) has it, and the guide names no other way to get it:
+        # - only its tier token or a chest ("[item=279038] Unconfirmed (Raid Drop)": Shadow Priest's Pants of Conviction,
+        #   from Barrow Deeps);
+        # - a boss Wowhead gives no zone yet (Barrow Deeps' Darlissa), or a second boss in a raid: Enhancement's
+        #   "[item=22321]/[item=278304]" from "[npc=9568]/[npc=249787]" gives both trinkets Overlord Wyrmthalak
+        #   (Blackrock Spire), though Prism of Duality is Anara Chillwind's (Hyjal Summit);
+        # - trash the raid's loot also calls trash (Frost Giant Belt, "Hyjal Trash" in Mount Hyjal);
+        # - a quest the raid's loot lists under its boss: Onyxia Tooth Pendant is the Head of Onyxia's reward.
+        # A vendor, craft or world drop (Valiant's Waistguard is also sold for Reals; Dream's Divide is a BoE) is another
+        # way to get it, and so is a boss the guide places in a zone with no second boss in a raid.
+        drop = loot_drop.get(row['id'])
+        if not drop: return False
+        k = src.get('k')
+        in_raid = lambda npc: meta['zone'].get((meta['npc'].get(npc) or {}).get('z'), {}).get('t') == 'Raid'
+        return (k in ('container', 'object', 'other', 'quest') or (k in ('boss', 'zone') and not z)
+                or (k == 'boss' and any(in_raid(a) for a in src.get('alt', [])))
+                or (k == 'trash' and (drop.get('b') or '').lower() == 'trash'))
 
     checks = []  # for the guide check's report: what in a guide looks like a mistake
-    loot_ids = {it.get('id') for it in raid_loot().get('items', [])}  # the raids' drops
     for key, (rows, enchants, updated, sets, named, planners) in raw.items():
         cls, label, role, path = GUIDES[key]
         # An item in one of the guide's pre-raid gear sets but in none of its ranked tables: usually a table row Wowhead's

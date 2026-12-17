@@ -48,6 +48,12 @@ jobs:
             git checkout -- loot.js
             echo "::warning::Couldn't rebuild the raids' loot list (softres.it or WoWSims): it stays as it is."
           }
+          # The gear lists tell a guide's unconfirmed raid drops by the raids' loot (tools/build-gear.py raid_drop), and
+          # the build above read the old loot list: with a new one, build them again (the guides and tooltips are in
+          # .cache now, so nothing more is downloaded), or the change would show up 12 hours later as a guide change.
+          if ! git diff --quiet -- loot.js; then
+            python3 -I tools/build-gear.py .cache 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
 
       - name: Save the Wowhead tooltips
         if: always() && hashFiles('.cache/tt/**') != ''
