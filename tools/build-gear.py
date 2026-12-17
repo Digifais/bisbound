@@ -89,12 +89,16 @@ PRE_SET = re.compile(r'pre[- ]?(?:raid|bis)\b', re.I)  # a gear set or planner f
 # Realistic" (the best for the effort), "Pre-raid BiS" (both are this item), or "Behind in the full Raid BiS gear" (BiS
 # on its own but not in the Raid BiS gear, so Great). Situational tags such as "BiS vs Demons" or "BiS in Marsh and Swamp
 # areas" are notes too: the grade before the tags is the item's rank.
-PRE_MARK = re.compile(r'pre[- ]?raid\s+(?:technical|bis)\b', re.I)  # the guide's pre-raid BiS: see main
+PRE_MARK = re.compile(r'pre[- ]?raid\s+(?:technical|bis)\b', re.I)  # the guide's pre-raid BiS: see main (not on a budget pick)
 BEHIND = re.compile(r'\[small\]((?:(?!\[/small\]).)*?\bbehind\b(?:(?!\[/small\]).)*)\[/small\]', re.I | re.S)
 SMALL = re.compile(r'\[small\]((?:(?!\[/small\]).)*)\[/small\]', re.I | re.S)
 RAID_MARK = re.compile(r'(?<![\w-])(?<!pre )raid\s+bis\b', re.I)  # a "Raid BiS" tag, not "Pre-raid BiS"
 # a rank cell that only names the guide's pre-raid BiS: "Pre-BiS", "Budget Pre-BiS" (Balance, Arms), not "BiS / Pre-BiS"
-PRE_ONLY = re.compile(r'^(?:budget\s+)?pre[- ]?(?:raid\s+)?bis\b', re.I)
+PRE_ONLY = re.compile(r'^(?:budget[\s:/,-]+)?pre[- ]?(?:raid\s+)?bis\b', re.I)
+# Arms: a grade and, in brackets, the pre-raid pick it is: "Amazing (Pre-BiS)" Timbermaw Tunic is the guide's pre-raid BiS
+# chest, "Good (Budget Pre-BiS)" Savage Gladiator Chain its budget one. On the pre-raid list they rank as a "Pre-BiS"
+# and a "Budget Pre-BiS" cell do (BiS, Great); the raid list keeps the grade.
+PRE_NOTE = re.compile(r'\(\s*(budget[\s:/,-]+)?pre[- ]?(?:raid\s+)?bis\s*\)', re.I)
 # Raids whose Wowhead tooltip says "Type: Zone": Onyxia's Lair, Molten Core, Blackwing Lair, Zul'Gurub, the two Ahn'Qiraj
 # raids and Naxxramas.
 RAID_ZONES = {2159, 2717, 2677, 1977, 3429, 3428, 3456}
@@ -120,8 +124,18 @@ def fetch(url, path, binary=False):
     return data if binary else data.decode('utf-8')
 
 
+GUIDE_NAMES = {}  # item id -> name, from the item data the guide pages carry: names for rows the build leaves out
+
+
 def guide_markup(key):
     html = fetch(WH + GUIDES[key][3], os.path.join(CACHE, 'guides', key + '.html'))
+    for m in re.finditer(r'WH\.Gatherer\.addData\(\s*3\s*,\s*\d+\s*,\s*', html):  # type 3: items (1 is NPCs, 6 spells)
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html[m.end():])
+        except ValueError:
+            continue
+        for i, d in data.items() if isinstance(data, dict) else ():
+            if i.isdigit() and isinstance(d, dict) and d.get('name_enus'): GUIDE_NAMES.setdefault(int(i), d['name_enus'])
     best = None
     for m in re.finditer(r'WH\.markup\.printHtml\(', html):
         try:
@@ -168,7 +182,7 @@ def table_items(md):
             continue
         for r in rows[1:]:
             if len(r) > col:
-                found.update(int(i) for i in re.findall(r'\[item=(\d+)', r[col]))
+                found.update(i for i, _ in split_items(r[col]))
     return found
 
 
@@ -292,43 +306,79 @@ def ids(tag, s):
     return [int(x) for x in re.findall(r'(?<![a-z_])' + tag + r'=(\d+)', s)]
 
 
+# A rank cell's grade is its first rank word; what follows is a note. Arms Warrior's guide: "you might see an item listed
+# as Great, but (Amazing Humanoid) or (BiS Humanoid). This means the item is ranked Great and placed in the list based
+# on that ranking", so "Great (BiS Elemental)" and "Fine (Great Beasts)" rank as their first word, and so do Arcane
+# Mage's "Great BiS against Undead" and "Great or BiS Against Humanoids", and Shadow Priest's "BiS/Situational (vs Elves)"
+# Prism of Duality (BiS, in its raid BiS set). Where two phrases start at the same place, the first listed wins.
+RANK_WORDS = [
+    (r'near\s+bis', 'Great'),
+    # Arms, Balance: "Budget Pre-BiS", the cheaper pick under its Pre-BiS one (and "Budget BiS", "Budget Alternative BiS")
+    (r'budget[\s:/,-]+(?:[\w-]+\s+)?(?:pre[- ]?(?:raid[\s:-]+)?)?(?:bis|best[\s-]+in[\s-]+slot)', 'Great'),
+    # "Pre-BiS", "Pre-Raid BiS", "Pre-raid: Best in Slot": the guide's pre-raid BiS
+    (r'(?:pre[- ]?(?:raid[\s:-]+)?)?(?:bis|best[\s-]+in[\s-]+slot)', 'BiS'),
+    (r'great|amazing', 'Great'),  # Arms: BiS > Amazing > Great > Good > Decent/Fine > Pre-BiS ("Amazing" stays, as the note)
+    (r'good', 'Good'),
+    # Arcane Mage: "Bare Minimum", the rows under its Okay and Option ones
+    (r'option(?:al|s)?|okay|decent|fine|replace|bare\s+minimum', 'Option'),
+    (r'boe|craftable', 'Option'),  # Balance Druid's guide ends a slot's table with "BoE/Craftable" rows, below its "Good Alternative" ones
+    (r'situational', 'Situational'),
+]
+RANK_RE = re.compile('|'.join(r'\b(%s)\b' % p for p, _ in RANK_WORDS))
+
+
 def norm_rank(raw):
+    """The site's rank for a rank cell, or None: a row with a rank word the build doesn't know is left out, and named
+    in the guide check's report (see the end of main)."""
     t = strip(BEHIND.sub(' ', raw)).lower()  # "Great [small]Behind in the full Raid BiS gear[/small]" is Great
     t = t.replace('bis', 'bis ').strip()
-    if re.search(r'\bnear bis\b', t): return 'Great'
-    if re.search(r'\bbis\b', t):
-        if re.match(r'budget\b', t): return 'Great'  # Arms: "Budget Pre-BiS", the cheaper pick under its Pre-BiS one
-        # Arms: "BiS Situational" Hand of Justice, "largely our third-best option" (BiS against dwarves), above its
-        # Situational rows
-        if 'situational' in t: return 'Great'
-    if re.search(r'\bbis\b|best in slot', t): return 'BiS'
-    if 'great' in t: return 'Great'
-    if 'good' in t: return 'Good'
-    if 'situational' in t: return 'Situational'
-    if re.search(r'option|okay|decent|replace', t): return 'Option'
-    # Balance Druid's guide ends a slot's table with "BoE/Craftable" rows, below its "Good Alternative" ones
-    if re.search(r'\bboe\b|craftable', t): return 'Option'
-    # the Warlock guides' "Pre-raid" grade, below Optional: "Pre-raid [small]Pre-raid Realistic[/small]"
+    # the grade is in the words before a bracket: "Stellar (BiS Aquatic)" has a grade the build doesn't know, not BiS
+    t = t.split('(')[0].strip() or t
+    m = RANK_RE.search(t)
+    if m: return RANK_WORDS[m.lastindex - 1][1]
+    # no grade, only the item's quality: Holy Priest's "Legendary" healer staff, listed under the BiS staff and above the
+    # Pre-Raid BiS one (a "Legendary BiS" would be BiS)
+    if re.search(r'\blegendary\b', t): return 'Great'
+    # no grade, only a target: Enhancement Shaman's "Against Undead" totem, under its Great ones
+    if re.match(r'(?:against|vs)\b', t): return 'Situational'
+    # the Warlock guides' "Pre-raid" grade, below Optional: "Pre-raid [small]Pre-raid Realistic[/small]" ("Pre-raid BiS"
+    # and "Pre-raid Great" are BiS and Great)
     if re.match(r'pre[- ]?raid\b', t): return 'Pre-raid'
     return None
+
+
+# the grade words rank_note leaves out, as the site shows the rank (Amazing, Legendary, Bare Minimum stay, as notes)
+NOTE_GRADE = re.compile(r'\b(?:near\s+bis|alternative\s+bis|bis|great|good|optional|options|option|okay|decent|fine|situational)\b[\s:-]*', re.I)
 
 
 def rank_note(raw):
     behind = BEHIND.search(raw)
     if behind: return strip(behind.group(1))[:40]  # "Behind in the full Raid BiS gear", BiS and all
     t = strip(raw)
-    if norm_rank(raw) == 'Pre-raid':  # the rank says Pre-raid: "Pre-raid [small]Pre-raid Realistic[/small]" is Realistic
+    if SMALL.search(raw):  # the tags as written: "Raid BiS · Pre-raid Technical", "BiS vs Humanoids" (an Optional item)
+        tags = [strip(s) for s in SMALL.findall(raw)]
+        if norm_rank(raw.split('[small]')[0]) == 'Pre-raid':  # "Pre-raid [small]Pre-raid Realistic[/small]" is Realistic
+            tags = [re.sub(r'^pre[- ]?raid\s+(?=technical|realistic)', '', x, flags=re.I) for x in tags]
+        return ' · '.join(tags)[:40]
+    if norm_rank(raw) == 'Pre-raid':  # a bare "Pre-raid"
         t = re.sub(r'^(?:pre[- ]?raid\b\s*)+', '', t, flags=re.I)
-    elif SMALL.search(raw):  # the tags as written: "Raid BiS · Pre-raid Technical", "BiS vs Humanoids" (an Optional item)
-        return ' · '.join(strip(s) for s in SMALL.findall(raw))[:40]
     pre = PRE_ONLY.match(t)
     if pre and pre.end() == len(t):  # "Pre-BiS" says only the rank; "Budget Pre-BiS" is the budget pick
         return 'Budget' if t.lower().startswith('budget') else ''
     if re.fullmatch(r'bis\s*/\s*pre[- ]?bis', t, re.I): return ''  # all rank, no note
-    if re.fullmatch(r'bis\s+situational', t, re.I): return 'Situational BiS'  # ranked Great: see norm_rank
-    t = re.sub(r'^(near\s+bis|alternative\s+bis|bis|great|good|optional|options|option|okay|decent|situational)\b[\s:-]*', '', t, flags=re.I)
-    t = re.sub(r'\b(bis|great|good|optional|option)\b', '', t, flags=re.I).strip(' -()')
-    return t[:40]
+    # "Amazing (BiS Humanoid)": the grade's own note, then the bracket as written: what the item is against that target,
+    # or before raids ("Amazing (Pre-BiS)" is the guide's pre-raid BiS: see PRE_NOTE)
+    m = re.fullmatch(r'([^(]*?)\s*\(([^)]*)\)?', t)
+    if m and norm_rank(m.group(1)):
+        head, inner = rank_note(m.group(1)), m.group(2).strip()
+        if PRE_ONLY.fullmatch(inner): inner = 'Budget pre-raid BiS' if inner.lower().startswith('budget') else 'Pre-raid BiS'
+        return ('%s (%s)' % (head, inner) if head else inner)[:40]
+    # the words around the grade: "Alternative Hit BiS" is Alternative Hit, "Great BiS against Undead" is BiS against
+    # Undead, "Great or BiS Against Humanoids" is BiS Against Humanoids, "BiS/Situational" is Situational
+    g = NOTE_GRADE.search(t)
+    if g: t = t[:g.start()] + ' ' + t[g.end():]
+    t = re.sub(r'^\s*(?:(?:or|and)\b|&|/)\s*', '', t, flags=re.I)
+    return re.sub(r'\s+', ' ', t).strip(' -:()/')[:40]
 
 
 def faction_of(text):
@@ -586,9 +636,11 @@ def main():
     # Items a guide shows as a Horde/Alliance pair ("[horde] item A / [alliance] item B") are faction-only in every guide.
     # (Tooltip text such as "Requires Stormpike Guard" is not enough: many Alterac Valley rewards are sold to both sides.)
     pair_fac = {}
+    tabled, unknown_rank = {}, {}  # a guide's ranked-table items, read or not; rows left out for a rank word the build doesn't know: (word, section, id)
     for key in GUIDES:
         md, updated = guide_markup(key)
-        print('= %s %s' % (key, ','.join(map(str, sorted(table_items(md))))), file=sys.stderr)  # for guide-report.py
+        tabled[key] = table_items(md)
+        print('= %s %s' % (key, ','.join(map(str, sorted(tabled[key])))), file=sys.stderr)  # for guide-report.py
         rows_out, enchants = [], {}
         for tbl, (section, ench, head, rows, tab, base) in enumerate(tables(md)):
             sslot = section_slot(section)
@@ -599,14 +651,19 @@ def main():
                 if len(r) <= max(ri, ii): continue
                 # the rank is the grade, without the [small] tags: "Great [small]Pre-raid BiS[/small]" is Great
                 lead = r[ri].split('[small]')[0]
-                rank = norm_rank(lead) or norm_rank(r[ri])
-                if not rank: continue
+                rank = norm_rank(lead) if strip(lead) else norm_rank(r[ri])
+                if not rank:  # named in the guide check's report (see the end of main)
+                    unknown_rank.setdefault(key, []).extend(((strip(lead) or strip(r[ri]))[:40], section, i) for i, _ in split_items(r[ii]))
+                    continue
                 grade = RANK_VALUE[rank]
-                mark = bool(PRE_MARK.search(strip(r[ri])))  # a tag calls it the guide's pre-raid BiS
+                pre_note = PRE_NOTE.search(strip(lead))  # "Amazing (Pre-BiS)": the pre-raid list's rank (see PRE_NOTE)
+                # a tag calls it the guide's pre-raid BiS (a budget pick's "Budget Pre-Raid BiS" doesn't)
+                mark = bool(PRE_MARK.search(strip(r[ri]))) and not re.match(r'budget\b', strip(lead), re.I) and not (pre_note and pre_note.group(1))
                 tags = strip(BEHIND.sub(' ', r[ri]))
                 # a rank cell that says the item is in the guide's raid BiS ("Raid BiS", "BiS / Pre-BiS"), or only in its pre-raid BiS
                 raid_mark = bool(RAID_MARK.search(tags) or re.match(r'bis\s*/\s*pre', tags, re.I))
                 pre_only = bool(PRE_ONLY.match(strip(lead)))
+                pre_r = ('Great' if pre_note.group(1) else 'BiS') if pre_note else None
                 has_src = si is not None and si < len(r)
                 src = parse_source(r[si]) if has_src else {'k': 'other'}
                 rfac = faction_of(r[ri])
@@ -627,7 +684,7 @@ def main():
                 for (iid, ifac), isrc in zip(cell, srcs):
                     rows_out.append({'id': iid, 'sec': section, 'sslot': sslot, 'r': rank, 'note': rank_note(r[ri]), 'tab': tab, 'base': base,
                                      'cell': [j for j, _ in cell if j != iid],  # the other items of this cell
-                                     'tbl': tbl, 'row': n, 'grade': grade, 'mark': mark, 'raid_mark': raid_mark, 'pre_only': pre_only,
+                                     'tbl': tbl, 'row': n, 'grade': grade, 'mark': mark, 'raid_mark': raid_mark, 'pre_only': pre_only, 'pre_r': pre_r,
                                      'src': isrc, 'fac': ifac or rfac or isrc.get('fac')})
                     item_ids.add(iid)
                 for src in srcs:
@@ -747,7 +804,8 @@ def main():
         # An item in one of the guide's pre-raid gear sets but in none of its ranked tables: usually a table row Wowhead's
         # markup lost (a missing [tr] cost Shadow Priest's Spellweaver's Turban on 11 December), so worth a look. (A raid
         # set can be ahead of the tables: a guide that doesn't rank raid drops yet may already show its raid BiS.)
-        in_rows, unranked = {r['id'] for r in rows}, {}
+        # (a row left out for its rank word has its own line: see the end of main)
+        in_rows, unranked = {r['id'] for r in rows} | {i for *_, i in unknown_rank.get(key, [])}, {}
         for n, its in (x for x in sets if PRE_RAID.search(x[0])):
             for i, *_ in its:
                 if i not in in_rows and n not in unranked.setdefault(i, []): unranked[i].append(n)
@@ -774,7 +832,8 @@ def main():
             low = {}
             for r in rows:
                 if r['mark']: low[r['tbl']] = min(low.get(r['tbl'], 9), r['grade'])
-            return [dict(r, r='BiS') if r['mark'] or r['grade'] > low.get(r['tbl'], 9) else r for r in rows]
+            up = lambda r: dict(r, r=r['pre_r']) if r.get('pre_r') and RANK_VALUE[r['pre_r']] > r['grade'] else r
+            return [dict(r, r='BiS') if r['mark'] or r['grade'] > low.get(r['tbl'], 9) else up(r) for r in rows]
         if sum(1 for r in rows if raid_drop(r)) < 3:
             out[key]['items'] = build_list(key, pre_best(rows))
             continue
@@ -861,6 +920,11 @@ def main():
         # the guide's pre-raid sets: the first is the pre-raid BiS; the others ("Low Effort") name the items they use
         if pre_sets:
             best_ids = {i for i, *_ in pre_sets[0][1]}
+            # an item only the set names (its row left out: see the end of main) needs its tooltip, like a raid set's
+            extra = best_ids - set(meta['item'])
+            if extra:
+                items.update(fetch_all('item', extra - set(items)))
+                add_items({i: items.get(i) for i in extra})
             # a set names one faction's item where the guide's row has both (Eye of Orgrimmar / Songstone of Ironforge)
             fac = lambda r: r['fac'] or pair_fac.get(r['id']) or (meta['item'].get(r['id']) or {}).get('f')
             facs = {r['id']: fac(r) for r in pre_rows}
@@ -905,6 +969,32 @@ def main():
                                   'tab': ' / '.join(names) or re.sub(r'\s+for\s.*$', '', raid_name),
                                   'items': build_list(key, raid_list)}}
         print(f'{key:22} pre-raid {len(out[key]["items"])} items, {out[key]["raids"][lk]["name"]} {len(out[key]["raids"][lk]["items"])} items', file=sys.stderr)
+
+    # Rows the build left out, for the guide check's report: a rank word it doesn't know (Arms Warrior's "Amazing" and four
+    # other words dropped 14 items on 16 December, and the pull requests blamed the guides), whether or not the item is on
+    # a list from another row; and items in a guide's ranked tables that are on none of its lists for another reason (a
+    # row it couldn't read). Items Wowhead has no page for are already named, as problems.
+    for key, (rows, *_) in raw.items():
+        gcls, glabel = GUIDES[key][:2]
+        iname = lambda i: (meta['item'].get(i) or {}).get('n') or GUIDE_NAMES.get(i) or 'item %d' % i
+        words = {}
+        for w, sec, i in unknown_rank.get(key, []):
+            words.setdefault(w, []).append('%s (%s)' % (iname(i), sec) if sec else iname(i))
+        if words:
+            n = sum(len(v) for v in words.values())
+            checks.append('%s %s: %s left out, as the build doesn\'t know %s rank word. %s'
+                          % (glabel, gcls.title(), '1 row is' if n == 1 else '%d rows are' % n, 'its' if n == 1 else 'their',
+                             '; '.join('"%s": %s' % (w, ', '.join(v)) for w, v in words.items())))
+        on_lists = {it['id'] for it in out[key]['items']} | {it['id'] for rl in (out[key].get('raids') or {}).values() for it in rl['items']}
+        read, skipped = {r['id'] for r in rows}, {i for *_, i in unknown_rank.get(key, [])}
+        missing = sorted(i for i in tabled.get(key, set()) - on_lists - skipped if i not in read or meta['item'].get(i))
+        by_why = {}
+        for i in missing:
+            by_why.setdefault('the build read the row but put it on no list' if i in read else "the build couldn't read the row", []).append(iname(i))
+        if missing:
+            checks.append('%s %s: %s in the guide\'s ranked tables but on none of its lists. %s'
+                          % (glabel, gcls.title(), '1 item is' if len(missing) == 1 else '%d items are' % len(missing),
+                             '; '.join('%s%s: %s' % (w[0].upper(), w[1:], ', '.join(ns)) for w, ns in by_why.items())))
 
     with open(os.path.join(ROOT, 'gear.js'), 'w') as f:
         f.write('/* Generated by tools/build-gear.py from the Wowhead WoW: Forever BiS guides. Do not edit by hand. */\n')

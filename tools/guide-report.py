@@ -122,12 +122,12 @@ def main():
         head = '[The guide](%s), last updated %s.' % (new['guide'], new.get('updated') or '?')
         lines = changes(old['items'], new['items'])
         if short:
-            # what to look at on the guide: items that moved to the raid list only, and rows the build couldn't read
-            moved, unread = sorted(lost & now), sorted(skipped)
-            lines[:0] = ['- **Shorter list:** ' + note] + [
-                '- **Check:** %s: %s' % (what, ', '.join(link(i) for i in ids)) for what, ids in (
-                    ('on the raid list only now (the guide ranks them there, or the build misread where they come from)', moved),
-                    ("in the guide's tables but on none of its lists (rows the build couldn't read)", unread)) if ids]
+            # what to look at on the guide: items that moved to the raid list only (rows the build couldn't read are
+            # build-gear.py's "?" lines, under "Check the guide")
+            moved = sorted(lost & now)
+            lines[:0] = ['- **Shorter list:** ' + note] + (
+                ['- **Check:** on the raid list only now (the guide ranks them there, or the build misread where they come '
+                 'from): ' + ', '.join(link(i) for i in moved)] if moved else [])
         if old.get('enchants') != new.get('enchants'):
             lines.append('- **Enchants** changed.')
         if lines:
@@ -176,8 +176,9 @@ def main():
         report.append('### Not on the lists\nThe build skipped these (usually an item Wowhead has no page for yet):\n\n'
                       + '\n'.join('- ' + p for p in problems))
     if checks:
-        report.append('### Check the guide\nThese look like a mistake in the guide\'s markup (such as a table row the build '
-                      'can\'t read), so the item may be missing from a list:\n\n' + '\n'.join('- ' + c for c in checks))
+        report.append('### Check the guide\nThe build couldn\'t place these items: a rank word it doesn\'t know, or a mistake in '
+                      'the guide\'s markup (such as a table row it can\'t read). An item may be missing from a list, or be '
+                      '"Removed" above for that reason rather than by the guide:\n\n' + '\n'.join('- ' + c for c in checks))
     open(out, 'w', encoding='utf-8').write('\n\n'.join(report) + '\n')
 
     changed = not broken and bool(sections or meta_changed or other_meta)
