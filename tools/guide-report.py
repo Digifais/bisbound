@@ -7,8 +7,22 @@ Writes the report (Markdown, for the pull request) and prints changed=true or ch
 A guide whose only change is its "last updated" date doesn't count. A spec that disappears or loses more than half its
 items is taken for a page the build couldn't read (Wowhead changed its layout, or blocked the request): the script
 then fails, so no pull request empties a list.
+
+One exception: a guide that starts ranking raid gear keeps only a few pre-raid picks. Enhancement Shaman's did on
+16 December 2026: its pre-raid list went from 55 items to 25, 36 of the old ones gone from the guide, next to a new raid
+list of 60. A pre-raid list that lost more than half its items passes when all of these hold:
+- the spec had no raid list before and has one now (a spec that already had one keeps the strict rule);
+- some pre-raid items are left, and every slot the list had still has a pick (weapons count as one slot; one slot may
+  go without);
+- its lists together still name at least half as many items as before;
+- the build read nearly all of the guide's ranked tables: build-gear.py logs every item in their Item column, read or
+  not, as "= <spec> <ids>", and at most a tenth of them (or 2) may be on none of the lists, not counting items Wowhead
+  has no page for (the build's "! ... not found" lines);
+- more than half of the items that left the list are in none of those tables and on none of its lists: the guide
+  dropped them. (One still in the tables is a row the build skipped; one now on the raid list only is ranked there by
+  the guide, or the build misread where it comes from.)
 """
-import json, sys
+import json, re, sys
 
 WH = 'https://www.wowhead.com/forever'
 SLOTS = {'head': 'Head', 'neck': 'Neck', 'shoulder': 'Shoulders', 'back': 'Back', 'chest': 'Chest', 'wrist': 'Wrist',
@@ -55,15 +69,65 @@ def main():
                 lines.append('- **Changed:** %s (%s): %s' % (link(it['id']), SLOTS.get(it['slot'], it['slot']), ', '.join(what) or 'details'))
         return lines
 
+    def named(spec):  # every item a spec's lists name, pre-raid and raid
+        return {it['id'] for it in spec['items']} | {it['id'] for rl in (spec.get('raids') or {}).values() for it in rl['items']}
+
+    tabled, no_page = {}, {}  # build-gear.py's "= <spec> <ids>" lines: the items in a guide's ranked tables, read or not
+    for l in log:
+        if l.startswith('= '):
+            k, _, ids = l[2:].partition(' ')
+            tabled[k] = {int(i) for i in ids.split(',') if i.strip().isascii() and i.strip().isdigit()}
+        m = re.match(r'! (\S+): item (\d+) not found', l)
+        if m: no_page.setdefault(m.group(1), set()).add(int(m.group(2)))
+    group = lambda slot: 'weapons' if slot in ('mainhand', 'offhand', 'twohand') else slot  # one weapon pick is enough
+
     broken, sections = [], []
     for key, old in old_g.items():
         new = new_g.get(key)
-        if not new or len(new['items']) < len(old['items']) / 2:
-            broken.append('%s: %d items before, %d now' % (key, len(old['items']), len(new['items']) if new else 0))
+        if not new:
+            broken.append('%s: %d items before, 0 now' % (key, len(old['items'])))
             continue
+        short = len(new['items']) < len(old['items']) / 2  # the pre-raid list lost more than half its items
+        if short:
+            # fine only when the guide starts ranking raid gear (see the top)
+            was, now = named(old), named(new)
+            lost = {it['id'] for it in old['items']} - {it['id'] for it in new['items']}
+            table = tabled.get(key, set())
+            gone = lost - now - table  # left the guide: in none of its ranked tables, on none of its lists
+            skipped = table - now - no_page.get(key, set())  # in the guide's ranked tables, on none of its lists
+            no_pick = sorted({group(it['slot']) for it in old['items']} - {group(it['slot']) for it in new['items']})
+            fails = [why for bad, why in (
+                (not new['items'], 'no pre-raid items are left'),
+                (len(no_pick) > 1, 'no pre-raid pick for %s' % ', '.join(SLOTS.get(x, x.title()) for x in no_pick)),
+                (len(now) < len(was) / 2, 'its lists together name %d items, %d before' % (len(now), len(was))),
+                (key not in tabled, "the build log doesn't list the items in the guide's tables"),
+                (len(skipped) > max(2, len(table) // 10), "%d of the %d items in the guide's ranked tables are on none of "
+                 "its lists (rows the build couldn't read)" % (len(skipped), len(table))),
+                (key in tabled and len(gone) * 2 <= len(lost),
+                 "%d of the %d items that left the list are still in the guide's tables or on its raid list"
+                 % (len(lost - gone), len(lost))),
+            ) if bad]
+            if old.get('raids') or not new.get('raids') or fails:
+                broken.append('%s: %d items before, %d now%s' % (key, len(old['items']), len(new['items']),
+                              ' (it starts ranking raid gear, but %s)' % '; '.join(fails)
+                              if fails and new.get('raids') and not old.get('raids') else ''))
+                continue
+            note = ('%d items before, %d now, as the guide starts ranking raid gear (its new raid list has %d). %d of the '
+                    '%d items that left this list are in none of the guide\'s tables any more%s.'
+                    % (len(old['items']), len(new['items']), sum(len(rl['items']) for rl in new['raids'].values()),
+                       len(gone), len(lost), ', and every slot still has a pre-raid pick' if not no_pick
+                       else '; %s has no pre-raid pick any more' % SLOTS.get(no_pick[0], no_pick[0].title())))
+            print('~ %s: pre-raid list %s' % (key, note), file=sys.stderr)
         title = '%s %s' % (new['spec'], new['cls'].title())
         head = '[The guide](%s), last updated %s.' % (new['guide'], new.get('updated') or '?')
         lines = changes(old['items'], new['items'])
+        if short:
+            # what to look at on the guide: items that moved to the raid list only, and rows the build couldn't read
+            moved, unread = sorted(lost & now), sorted(skipped)
+            lines[:0] = ['- **Shorter list:** ' + note] + [
+                '- **Check:** %s: %s' % (what, ', '.join(link(i) for i in ids)) for what, ids in (
+                    ('on the raid list only now (the guide ranks them there, or the build misread where they come from)', moved),
+                    ("in the guide's tables but on none of its lists (rows the build couldn't read)", unread)) if ids]
         if old.get('enchants') != new.get('enchants'):
             lines.append('- **Enchants** changed.')
         if lines:

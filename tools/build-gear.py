@@ -154,6 +154,24 @@ def table_rows(body, with_attrs=False):
     return rows
 
 
+def table_items(md):
+    """The items in the Item column of every table with a Rank and an Item column (header cells that contain the words;
+    rows whose [tr] has attributes too), whether the build can read their rows or not. For the guide check
+    (tools/guide-report.py): an item in these tables that is on none of the lists was skipped by the build (a rank word
+    or a header it can't read), not dropped by the guide."""
+    found = set()
+    for tb in re.findall(r'\[table[^\]]*\](.*?)\[/table\]', md, flags=re.S):
+        rows = table_rows(tb, with_attrs=True)
+        head = [strip(c).lower() for c in rows[0]] if rows else []
+        col = next((n for n, h in enumerate(head) if 'item' in h), None)
+        if col is None or not any('rank' in h for h in head):
+            continue
+        for r in rows[1:]:
+            if len(r) > col:
+                found.update(int(i) for i in re.findall(r'\[item=(\d+)', r[col]))
+    return found
+
+
 def tab_sets(md, i):
     """The tabs of the [tabs] block that starts at md[i]: [(tab name, [(item id, source cell, slot)])], the items from
     the tab's Slot / Name / Source table (none without one); slot: section_slot of the Slot cell ("Off Hand": offhand)."""
@@ -570,6 +588,7 @@ def main():
     pair_fac = {}
     for key in GUIDES:
         md, updated = guide_markup(key)
+        print('= %s %s' % (key, ','.join(map(str, sorted(table_items(md))))), file=sys.stderr)  # for guide-report.py
         rows_out, enchants = [], {}
         for tbl, (section, ench, head, rows, tab, base) in enumerate(tables(md)):
             sslot = section_slot(section)
