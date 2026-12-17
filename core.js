@@ -30,6 +30,14 @@ const CORE = (() => {
   const raidLists = c => (SPECS[specKey(c)] || {}).raids || {};
   const listOf = c => (c.list && c.list !== 'pre' && raidLists(c)[c.list] ? c.list : 'pre');
   const factionOf = c => RACES[c.race].faction;
+  // A quest source that names one quest per faction (fq: Bloodseeker's "Hero of the Stormpike" and "Hero of the
+  // Frostwolf"; fz: each one's zone, where they differ), for a character of faction fac: that side's quest and zone.
+  // Without a faction it stays as it is (both shown).
+  const factionSrc = (src, fac) => {
+    if (!src || !src.fq || !src.fq[fac]) return src;
+    const { fq, fz, ...rest } = src;
+    return { ...rest, quest: fq[fac], ...(fz && fz[fac] ? { zone: fz[fac] } : {}) };
+  };
   const rangedName = c => CLASSES[c.cls].ranged;
   const slotName = (key, c) => (key === 'ranged' ? rangedName(c) : SLOT_BY_KEY[key].name);
 
@@ -187,7 +195,7 @@ const CORE = (() => {
       const sp = SPECS[specKey(c)];
       const fac = factionOf(c);
       itemCache.set(k, (sp ? (lk === 'pre' ? sp.items : sp.raids[lk].items) : []).filter(i => !i.fac || i.fac === fac).map((i, n) => ({
-        id: i.id, slot: i.slot, r: i.r, src: i.src, note: i.note || '', n,
+        id: i.id, slot: i.slot, r: i.r, src: factionSrc(i.src, fac), note: i.note || '', n,
         name: (META.item[i.id] || {}).n || `Item #${i.id}`,
         cat: CAT_OF[i.src.k] || null,
         cost: i.src.cost || 0,
@@ -349,7 +357,7 @@ const CORE = (() => {
 
   return {
     obj, NAME_MAX, AVATAR_URL, ICON_NAME, SLOT_BY_KEY, CAT_OF, RULE_BY_KEY, GOAL_BY_KEY, goalOf, strictView, ENCH_SLOTS,
-    BNET_PART, bnetName, bnetNameOk, specKey, specsOf, raidLists, listOf, factionOf, rangedName, slotName,
+    BNET_PART, bnetName, bnetNameOk, specKey, specsOf, raidLists, listOf, factionOf, factionSrc, rangedName, slotName,
     defaultWeapon, defaultChecklist, preDual, parseWorn, migrateChar, asSpec,
     guideItems, allItems, rankV, isOwned, HAND_KEYS, hasTwo, sameId, handPicks, isSkipped, isWished, isExcluded, isPursuable,
     byRank, activeSlots, slotInfo, allSlotInfo, progress, enchantList, bnetData, gameRank, tickWorn, specNeeds, cardOf, cardKey,

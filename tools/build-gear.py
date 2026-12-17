@@ -125,17 +125,30 @@ def fetch(url, path, binary=False):
 
 
 GUIDE_NAMES = {}  # item id -> name, from the item data the guide pages carry: names for rows the build leaves out
+# quest id -> its side in the quest data the guide pages carry: 1 Alliance, 2 Horde (3 both, 0 not set). Wowhead's
+# tooltips don't say; parse_source uses it for a source that names one quest per faction.
+QUEST_SIDE = {}
+QUEST_NAME = {}  # quest id -> name, from the same data
+
+
+def mirrored(a, b):
+    """Two quests that are one quest for each faction: the same name, one Alliance and one Horde ("Saving the Best for
+    Last" 84200 and 9010). Unlike a pair of different quests (Saving Sharpbeak, Job Opening), they reward the same."""
+    return bool(QUEST_NAME.get(a)) and QUEST_NAME.get(a) == QUEST_NAME.get(b) and {QUEST_SIDE.get(a), QUEST_SIDE.get(b)} == {1, 2}
 
 
 def guide_markup(key):
     html = fetch(WH + GUIDES[key][3], os.path.join(CACHE, 'guides', key + '.html'))
-    for m in re.finditer(r'WH\.Gatherer\.addData\(\s*3\s*,\s*\d+\s*,\s*', html):  # type 3: items (1 is NPCs, 6 spells)
+    for m in re.finditer(r'WH\.Gatherer\.addData\(\s*([35])\s*,\s*\d+\s*,\s*', html):  # type 3: items, 5: quests (1 is NPCs, 6 spells)
         try:
             data, _ = json.JSONDecoder().raw_decode(html[m.end():])
         except ValueError:
             continue
         for i, d in data.items() if isinstance(data, dict) else ():
-            if i.isdigit() and isinstance(d, dict) and d.get('name_enus'): GUIDE_NAMES.setdefault(int(i), d['name_enus'])
+            if not (i.isdigit() and isinstance(d, dict)): continue
+            if m.group(1) == '3' and d.get('name_enus'): GUIDE_NAMES.setdefault(int(i), d['name_enus'])
+            if m.group(1) == '5' and d.get('_side') in (1, 2, 3): QUEST_SIDE.setdefault(int(i), d['_side'])
+            if m.group(1) == '5' and d.get('name_enus'): QUEST_NAME.setdefault(int(i), d['name_enus'])
     best = None
     for m in re.finditer(r'WH\.markup\.printHtml\(', html):
         try:
@@ -435,7 +448,10 @@ def split_items(cell):
         after = cell[m.end():m.end() + 60]
         fac = None
         # the faction marker sits right before the item (icon/img) or right after it
-        pre = re.split(r'\[item=\d+[^\]]*\]', before)[-1]
+        parts = re.split(r'\[item=\d+[^\]]*\]', before)
+        # after an earlier item, only this item's own line: the mage guides' "[item=270225] [icon name=side_horde]
+        # [/icon]\n[item=270276] [icon name=side_alliance][/icon]" marks the second item Alliance, not Horde
+        pre = parts[-1].rsplit('\n', 1)[-1] if len(parts) > 1 else parts[-1]
         post = re.split(r'\[item=|\n', after)[0]
         # "[item=1] (Alliance) or [item=2] (Horde)": a "(Faction)" right after an item belongs to that item
         tag = re.match(r'\s*\((alliance|horde)\)', post, re.I)
@@ -449,6 +465,24 @@ def split_items(cell):
     for i, f in found:
         if i not in seen:
             seen.add(i); out.append((i, f))
+    return out
+
+
+def quest_zones(cell):
+    """Quest id -> its [zone=]: the one written after it, before the next quest ("[quest=84164] (Alliance) ([zone=1537])
+    [quest=84172] (Horde) ([zone=1637])" is {84164: 1537, 84172: 1637}), or, in a cell that writes the zone first, the
+    one written before it ("[zone=1637]: [quest=4004]")."""
+    out, marks = {}, list(re.finditer(r'(?<![a-z_])quest=(\d+)', cell))
+    first_zone = re.search(r'(?<![a-z_])zone=\d+', cell)
+    zone_first = bool(marks and first_zone and first_zone.start() < marks[0].start())
+    for k, m in enumerate(marks):
+        if zone_first:
+            zs = re.findall(r'(?<![a-z_])zone=(\d+)', cell[marks[k - 1].end() if k else 0:m.start()])
+            z = zs[-1] if zs else None
+        else:
+            z = re.search(r'(?<![a-z_])zone=(\d+)', cell[m.end():marks[k + 1].start() if k + 1 < len(marks) else len(cell)])
+            z = z.group(1) if z else None
+        if z: out.setdefault(int(m.group(1)), int(z))
     return out
 
 
@@ -492,6 +526,16 @@ def parse_source(cell):
     elif quests:
         src = {'k': 'quest', 'quest': quests[0]}
         if len(quests) > 1: src['alt'] = quests[1:3]
+        # one quest per faction (Bloodseeker: "Hero of the Stormpike", "Hero of the Frostwolf"), whichever the guide names
+        # first: fq gives each side its own, so the site shows a Horde character the Horde quest
+        fq = {}
+        for q in quests[:3]:
+            if QUEST_SIDE.get(q) in (1, 2): fq.setdefault('A' if QUEST_SIDE[q] == 1 else 'H', q)
+        if len(fq) == 2:
+            src['fq'] = fq
+            qz = quest_zones(cell)  # and each side's zone: Darkmantle's quests are in Ironforge and Orgrimmar
+            fz = {f: qz[q] for f, q in fq.items() if q in qz}
+            if len(fz) == 2 and fz['A'] != fz['H']: src['fz'] = fz
     elif 'tribute' in text:
         src = {'k': 'boss', 'npc': 11501, 'note': 'Tribute run'}
     elif re.search(r'zone drop|trash', text) and (zones or zone_by_name(text)):
@@ -714,6 +758,28 @@ def main():
                     part = {int(i): k for k, p in enumerate(iparts) for i in re.findall(r'\[item=(\d+)', p)}
                     if 1 < len(sparts) == len(iparts):
                         srcs = [parse_source(sparts[part[iid]]) if iid in part else src for iid, _ in cell]
+                    # as many items as quests, in the same order: item k comes from quest k. Shadow Priest's "[item=270225]
+                    # [item=270276]" from "[quest=7862] [quest=2994]": Jewel of the Guard Captain from the Horde's Job
+                    # Opening, Cleansed Vilebranch Icon from the Alliance's Saving Sharpbeak (not a quest pair for both);
+                    # Songstone of Ironforge and Eye of Orgrimmar, from "The Princess's Surprise" and "The Princess Saved?"
+                    for ip, sp_ in (zip(iparts, sparts) if 1 < len(sparts) == len(iparts) else [(r[ii], r[si])]):
+                        gi, qs = [i for i, _ in split_items(ip)], list(dict.fromkeys(ids('quest', sp_)))
+                        if len(gi) < 2 or len(qs) != len(gi) or (len(qs) == 2 and mirrored(*qs)): continue  # one quest's choices
+                        # the factions the build knows must agree: all reversed, two items swap; mixed, it's left alone
+                        ifac = dict(split_items(ip))
+                        side = lambda q: {1: 'A', 2: 'H'}.get(QUEST_SIDE.get(q))
+                        agree = [(ifac.get(i) or pair_fac.get(i)) == side(q) for i, q in zip(gi, qs) if (ifac.get(i) or pair_fac.get(i)) and side(q)]
+                        if agree and not any(agree) and len(qs) == 2: qs = qs[::-1]
+                        elif agree and not all(agree): continue
+                        qz = quest_zones(sp_)
+                        for iid, q in zip(gi, qs):
+                            for k, (cid, _) in enumerate(cell):
+                                if cid != iid or srcs[k].get('k') != 'quest': continue
+                                one = {x: y for x, y in srcs[k].items() if x not in ('alt', 'fq', 'fz')}
+                                one['quest'] = q
+                                if q in qz: one['zone'] = qz[q]
+                                elif len(set(qz.values())) > 1: one.pop('zone', None)  # another quest's zone
+                                srcs[k] = one
                 if {'H', 'A'} <= {f for _, f in cell}:
                     for iid, ifac in cell:
                         if ifac: pair_fac[iid] = ifac if pair_fac.get(iid, ifac) == ifac else ''  # '' = guides disagree
@@ -728,6 +794,8 @@ def main():
                     if src.get('zone'): zone_ids.add(src['zone'])
                     for a in src.get('alt', []) if src['k'] == 'boss' else []: npc_ids.add(a)
                     if src.get('quest'): quest_ids.add(src['quest'])
+                    quest_ids.update(src.get('fq', {}).values())
+                    zone_ids.update(src.get('fz', {}).values())
                     if src.get('item'): item_ids.add(src['item'])
         for slot, lst in enchants.items():
             for kind, i in lst: ench_ids[kind].add(i)
@@ -1005,6 +1073,33 @@ def main():
                                   'tab': ' / '.join(names) or re.sub(r'\s+for\s.*$', '', raid_name),
                                   'items': build_list(key, raid_list)}}
         print(f'{key:22} pre-raid {len(out[key]["items"])} items, {out[key]["raids"][lk]["name"]} {len(out[key]["raids"][lk]["items"])} items', file=sys.stderr)
+
+    # An item's quest source that names one side of a quest pair another guide names both of for the same item (Arms
+    # Warrior's Blackhand's Breadth: only the Alliance's General Drakkisath's Demise; Fury's: it or the Horde's For The
+    # Horde!) gets the pair too. Only for that item: a pair's quests may reward each side its own item. A quest with two
+    # different pairs for the item is left as it is.
+    lists = lambda spec: [spec['items']] + [rl['items'] for rl in (spec.get('raids') or {}).values()]
+    # A mirrored pair (one quest for each faction, the same name: Darkmantle Cap's "Saving the Best for Last") is the
+    # quest's, so Darkmantle Tunic's, which names only the Alliance's, gets it too.
+    pairs, mirror = {}, {}
+    for spec in out.values():
+        for lst in lists(spec):
+            for it in lst:
+                s = it['src']
+                for q in (s.get('fq') or {}).values():
+                    pair = json.dumps({x: s[x] for x in ('fq', 'fz') if x in s}, sort_keys=True)
+                    pairs.setdefault((it['id'], q), set()).add(pair)
+                    if mirrored(s['fq']['A'], s['fq']['H']): mirror.setdefault(q, set()).add(pair)
+    for spec in out.values():
+        for lst in lists(spec):
+            for it in lst:
+                s = it['src']
+                p = pairs.get((it['id'], s.get('quest'))) or mirror.get(s.get('quest'), ())
+                if s.get('k') == 'quest' and not s.get('fq') and len(p) == 1:
+                    it['src'] = dict(s, **json.loads(next(iter(p))))
+    named_q = {q for spec in out.values() for lst in lists(spec) for it in lst for q in (it['src'].get('fq') or {}).values()}
+    for i, d in fetch_all('quest', named_q - set(meta['quest'])).items():  # each side's name, for the site
+        if d: meta['quest'][i] = {'n': d.get('name', '')}
 
     # Rows the build left out, for the guide check's report: a rank word it doesn't know (Arms Warrior's "Amazing" and four
     # other words dropped 14 items on 16 December, and the pull requests blamed the guides), whether or not the item is on

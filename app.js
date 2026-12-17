@@ -3,7 +3,7 @@
 (() => {
   // The BiS maths is in core.js (CORE), shared with the roster refresh (tools/roster-refresh.mjs)
   const { obj, NAME_MAX, AVATAR_URL, ICON_NAME, SLOT_BY_KEY, CAT_OF, RULE_BY_KEY, GOAL_BY_KEY, goalOf, strictView, ENCH_SLOTS,
-    BNET_PART, bnetName, bnetNameOk, specKey, specsOf, raidLists, listOf, factionOf, rangedName, defaultWeapon, defaultChecklist,
+    BNET_PART, bnetName, bnetNameOk, specKey, specsOf, raidLists, listOf, factionOf, factionSrc, rangedName, defaultWeapon, defaultChecklist,
     preDual, parseWorn, migrateChar, asSpec, guideItems, rankV, HAND_KEYS, sameId, byRank } = CORE;
   // This page's version (app.js?v=N), to spot when a newer one is on the site.
   const APP_V = (() => { const m = document.currentScript && /[?&]v=(\d+)/.exec(document.currentScript.src); return m ? Number(m[1]) : 0; })();
@@ -487,10 +487,14 @@
       case 'trash': bits.push(`Trash / zone drop${withInst ? ' · ' + instName() : ''}`); break;
       case 'zone': bits.push(`${esc(s.note || 'Several bosses')}${withInst ? ' · ' + instName() : ''}`); break;
       case 'object': bits.push(`${esc(s.note || 'Chest')}${withInst ? ' · ' + instName() : ''}`); break;
-      case 'quest':
-        bits.push(s.quest ? `<span class="chip quest">Quest: ${questLink(s.quest)}</span>` : '<span class="chip quest">Quest</span>');
-        if (s.zone && zoneName(s.zone)) bits.push(esc(zoneName(s.zone)));
+      case 'quest': {
+        // fq: one quest per faction and no character to pick for (core.js factionSrc): both, and both zones
+        bits.push(s.fq ? `<span class="chip quest">Quest: ${questLink(s.fq.A)} / ${questLink(s.fq.H)}</span>`
+          : s.quest ? `<span class="chip quest">Quest: ${questLink(s.quest)}</span>` : '<span class="chip quest">Quest</span>');
+        const zones = (s.fq && s.fz ? [s.fz.A, s.fz.H] : [s.zone]).map(zoneName).filter(Boolean);
+        if (zones.length) bits.push(esc(zones.join(' / ')));
         break;
+      }
       case 'vendor':
         bits.push(`${s.npc ? npcLink(s.npc) : 'Vendor'}${s.zone && zoneName(s.zone) ? ' · ' + esc(zoneName(s.zone)) : ''}`);
         if (s.faction) bits.push('<span class="chip">Reputation</span>');
@@ -1176,10 +1180,10 @@
   // narrow it: the sim weighs every item, PvP and crafted ones too.
   function prePool(c) {
     const sp = SPECS[specKey(c)], fac = factionOf(c);
-    return (sp ? sp.items : []).filter(i => !i.fac || i.fac === fac);
+    return (sp ? sp.items : []).filter(i => !i.fac || i.fac === fac).map(i => (i.src && i.src.fq ? { ...i, src: factionSrc(i.src, fac) } : i));
   }
   // The raid drops, and the guide's pre-raid list with each item's faction there: the engine goes by WoWSims' sources
-  // first (the mage guides have the Alliance's Cleansed Vilebranch Icon as Horde's)
+  // first (the build once read the mage guides' Alliance Cleansed Vilebranch Icon as Horde's)
   function bisPool(c, rec) {
     const out = new Map(), sp = SPECS[specKey(c)];
     for (const e of raidPool(c, rec && rec.raids)) out.set(e.id, { id: e.id, from: 'raid' });
@@ -1516,7 +1520,7 @@
     // gear found while the item was on the raids' list by mistake (Warden's Signet of Brilliance, a reward from The
     // Watchers, until v105): where the guides say it comes from
     const guide = ITEM_SRC.get(id);
-    return guide && guide.k !== 'other' ? `<span>${sourceHTML({ src: guide })}</span>` : '';
+    return guide && guide.k !== 'other' ? `<span>${sourceHTML({ src: factionSrc(guide, factionOf(c)) })}</span>` : '';
   }
   const Z95 = 1.96; // WoWSims' rounds.Z95: its Batch ties a row with the gear it started from within this many paired standard errors
   const fmtN = x => (Math.abs(x) >= 100 ? Math.round(x).toLocaleString('en') : x.toFixed(1));
@@ -2188,7 +2192,7 @@
   function srcFor(card, id, spec = card.spec) {
     const k = `${card.cls}-${spec}`;
     if (!specSrc.has(k)) specSrc.set(k, new Map(specLists(SPECS[k]).flat().map(i => [i.id, i.src])));
-    return specSrc.get(k).get(id) || ITEM_SRC.get(id);
+    return factionSrc(specSrc.get(k).get(id) || ITEM_SRC.get(id), (RACES[card.race] || {}).faction);
   }
   function needsByInstance() {
     const map = new Map(); // inst -> boss -> itemId -> [{card, wish}]
