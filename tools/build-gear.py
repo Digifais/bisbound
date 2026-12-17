@@ -9,7 +9,7 @@ type through Wowhead's tooltip API. A raid boss Wowhead has no map for gets its
 raid from the raids' loot in loot.js (tools/build-loot.py). Results are cached
 in <cache-dir>, so a second run is quick. Only the standard library is used.
 """
-import json, os, re, sys, time, urllib.request, concurrent.futures as cf
+import bisect, json, os, re, sys, time, urllib.request, concurrent.futures as cf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, '.cache')
@@ -150,6 +150,42 @@ def guide_markup(key):
     return best, (updated.group(1)[:10] if updated else '')
 
 
+TABLE_OPEN = re.compile(r'\[table([^\]]*)\]')
+TABLE_STOP = re.compile(r'\[h[1-6]\b|\[/tabs?\]')  # where a table with no [/table] ends, short of the next table
+
+
+def find_tables(md):
+    """[(attrs, body)] for each [table] in md. A table ends at its [/table]. One with no [/table] before the next table
+    ends at the next table, heading or tab end, or at the end of the markup: the last tables of Arms Warrior's guide
+    (Ranged) and Restoration Shaman's (Relics) have no [/table] (17 December 2026). An opener whose first row is an item
+    row, not a header, starts no table: a [table] pasted twice inside one keeps its rows in that table."""
+    opens = list(TABLE_OPEN.finditer(md))
+    starts = [m.start() for m in opens]
+    closes = [m.start() for m in re.finditer(r'\[/table\]', md)]
+    stops = [m.start() for m in TABLE_STOP.finditer(md)]
+    row_ends = [m.start() for m in re.finditer(r'\[/tr\]', md)]
+
+    def after(xs, i):  # the first position in xs at or after i, else the end of the markup
+        k = bisect.bisect_left(xs, i)
+        return xs[k] if k < len(xs) else len(md)
+    # the openers that start a table: their first row (up to its [/tr], or the next opener) isn't an item row
+    real = [m.start() for m in opens if md.find('[item=', m.end(), min(after(row_ends, m.end()), after(starts, m.end()))) < 0]
+    out, pos = [], 0
+    for m in opens:
+        if m.start() < pos:
+            continue  # inside the table before it: a stray opener
+        start, nxt = m.end(), after(real, m.end())
+        close = after(closes, start)
+        if close < nxt:
+            out.append((m.group(1), md[start:close]))
+            pos = close + len('[/table]')
+        else:
+            end = min(nxt, after(stops, start))
+            out.append((m.group(1), md[start:end]))
+            pos = end
+    return out
+
+
 def table_rows(body, with_attrs=False):
     """A [table]'s rows, each the list of its [td] cells. A row ends at [/tr]; its [tr] may be missing, which Wowhead's
     own page forgives (Shadow Priest's Head table has had Spellweaver's Turban that way since 11 December). Rows whose
@@ -174,7 +210,7 @@ def table_items(md):
     (tools/guide-report.py): an item in these tables that is on none of the lists was skipped by the build (a rank word
     or a header it can't read), not dropped by the guide."""
     found = set()
-    for tb in re.findall(r'\[table[^\]]*\](.*?)\[/table\]', md, flags=re.S):
+    for _, tb in find_tables(md):
         rows = table_rows(tb, with_attrs=True)
         head = [strip(c).lower() for c in rows[0]] if rows else []
         col = next((n for n, h in enumerate(head) if 'item' in h), None)
@@ -205,7 +241,7 @@ def tab_sets(md, i):
     out = []
     for name, chunk in spans:
         items = []
-        for tb in re.findall(r'\[table[^\]]*\](.*?)\[/table\]', chunk, flags=re.S):
+        for _, tb in find_tables(chunk):
             rows = table_rows(tb, with_attrs=True)
             head = [strip(c).lower() for c in rows[0]] if rows else []
             if head[:1] != ['slot'] or not ({'name', 'item'} & set(head)):
@@ -584,7 +620,7 @@ def tables(md):
         for q in re.findall(r'\[quote[^\]]*\](.*?)\[/quote\]', part, flags=re.S):
             if 'enchant' in q.lower():
                 ench += [('item', i) for i in ids('item', q)] + [('spell', i) for i in ids('spell', q)]
-        for attrs, tb in re.findall(r'\[table([^\]]*)\](.*?)\[/table\]', part, flags=re.S):
+        for attrs, tb in find_tables(part):
             tab = re.search(r'tab="([^"]*)"', attrs)
             rows = table_rows(tb)
             if not rows: continue
