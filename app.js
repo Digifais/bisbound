@@ -928,8 +928,10 @@
   /* ================= sim (WoWSims Forever, embedded) ================= */
   // WoWSims reads its settings from a link: the hash is IndividualSimSettings (proto/ui.proto) in protobuf binary,
   // zlib-deflated, then base64; "?i=g" applies only the gear (with enchants), so talents, race, buffs and everything
-  // else stay as you set them in WoWSims. The best raid gear's link is the engine's, without "?i=": it carries the
-  // settings that gear was simmed with too. The frame lives outside #app, so re-renders don't reload it.
+  // else stay as you set them in WoWSims ("?i=gt": the talents too, for a guild character's page). The best raid gear's
+  // link is the engine's, without "?i=": it carries the settings that gear was simmed with too. Since 16 December 2026
+  // WoWSims asks before it applies a link that changes anything (an "Import from link" box, wowsims/forever#1624).
+  // The frame lives outside #app, so re-renders don't reload it.
   const SIM_URL = 'https://www.wowsims.com/forever/';
   const simPage = c => SIM_PAGE[specKey(c)] || SIM_PAGE[c.cls] || null;
   const simKey = c => `${c.id}:${specKey(c)}`;
@@ -954,19 +956,21 @@
     }
     return slots;
   }
-  async function simLink(c, slots) {
+  // talents: WoWSims' talents string, or null to leave WoWSims' talents as they are
+  async function simLink(c, slots, talents = null) {
     const varint = n => { const o = []; n = Math.floor(n); while (n > 127) { o.push((n % 128) | 128); n = Math.floor(n / 128); } o.push(n); return o; };
     const tag = (f, w) => varint(f * 8 + w);
     const num = (f, v) => (v ? [...tag(f, 0), ...varint(v)] : []);
     const msg = (f, b) => [...tag(f, 2), ...varint(b.length), ...b];
+    const str = (f, s) => (s ? msg(f, [...new TextEncoder().encode(s)]) : []);
     const API_VERSION = 4; // WoWSims' current proto version (ProtoVersion in proto/common.proto)
     const equipment = slots.flatMap(x => msg(1, x ? [...num(1, x.id), ...num(2, x.randomSuffix), ...num(3, x.enchant)] : [])); // EquipmentSpec.items: ItemSpec { id = 1, random_suffix = 2, enchant = 3 }
-    const player = [...num(1, SIM_RACE[c.race]), ...num(2, SIM_CLASS[c.cls]), ...msg(3, equipment), ...num(54, API_VERSION)]; // Player
+    const player = [...num(1, SIM_RACE[c.race]), ...num(2, SIM_CLASS[c.cls]), ...msg(3, equipment), ...str(39, talents), ...num(54, API_VERSION)]; // Player { talents_string = 39 }
     const settings = [...msg(3, player), ...num(15, API_VERSION)]; // IndividualSimSettings { player = 3, api_version = 15 }
     const z = new Uint8Array(await new Response(new Blob([new Uint8Array(settings)]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
     let bin = '';
     for (const b of z) bin += String.fromCharCode(b);
-    return `${SIM_URL}${simPage(c)}/?i=g#${btoa(bin)}`;
+    return `${SIM_URL}${simPage(c)}/?i=${talents == null ? 'g' : 'gt'}#${btoa(bin)}`;
   }
   let SIM = null;          // what the frame shows: { key, kind: 'gear' | 'goal' | 'worn' | 'bis', sig, url, frame, filled }
   let simLoading = null;   // the key being loaded
@@ -980,6 +984,28 @@
     }
     return simHost;
   }
+  // A guild character's gear and talents in WoWSims, from the Sim button on its page (renderWhoSim). Its frame lives
+  // outside #app too, after it, and shows only while that character's page shows its Sim bar. Where the browser has
+  // credentialless frames (Chrome, Edge) it runs with a storage of its own, which goes when BiSbound closes or reloads:
+  // the guildmate's gear and talents never land in the WoWSims settings your Sim tab keeps. All those frames in one page
+  // load share that storage, where WoWSims keeps its settings per sim: the first of each sim starts from WoWSims' defaults
+  // (rotation, buffs, consumables, race), later ones keep what was set in earlier ones. Other browsers give it the
+  // storage your Sim tab's WoWSims has.
+  const WHO_SIM_APART = typeof HTMLIFrameElement === 'function' && 'credentialless' in HTMLIFrameElement.prototype;
+  let WSIM = null;         // { id (the card's), spec, url, frame, filled, set ('active' | 'other' | ''), talents, gear, first }
+  const whoSimPages = new Set(); // the WoWSims sims (pages) loaded on characters' pages since BiSbound opened
+  let whoSimHost = null, whoFoot = null;
+  function whoSimHostEl() {
+    if (!whoSimHost) {
+      whoSimHost = document.createElement('div');
+      whoSimHost.id = 'whosimhost';
+      whoSimHost.hidden = true;
+      document.getElementById('app').after(whoSimHost);
+    }
+    return whoSimHost;
+  }
+  const whoSimShown = () => !!WSIM && UI.tab === 'guild' && UI.gtab === 'roster' && UI.who === WSIM.id;
+  function dropWhoSim() { if (WSIM && WSIM.frame) WSIM.frame.remove(); WSIM = null; }
   // What the character wore in the game at the last Battle.net sync, in the sim's slots, with the enchants it had.
   function wornSlots(c) {
     const slots = Array.from({ length: 17 }, () => null);
@@ -987,9 +1013,15 @@
     return slots;
   }
   function syncSim() {
-    const show = !!C && UI.tab === 'sim' && !!simPage(C);
+    // the guildmate's sim only under the page that drew its Sim bar: not once the character is gone or you're locked out
+    const show = !!C && UI.tab === 'sim' && !!simPage(C), who = whoSimShown() && !!app.querySelector('.simbar.whosim');
     if (simHost || show) simHostEl().hidden = !show;
-    app.classList.toggle('with-sim', show);
+    if (whoSimHost) whoSimHost.hidden = !who;
+    app.classList.toggle('with-sim', show || who);
+    // the credits move below the sim, which would end the page otherwise: they name Battle.net as the data's source
+    const foot = app.querySelector(':scope > footer.foot');
+    if (whoFoot && whoFoot !== foot) { whoFoot.remove(); whoFoot = null; }
+    if (who && foot) { whoSimHost.after(foot); whoFoot = foot; }
     if (show && (!SIM || SIM.key !== simKey(C)) && simLoading !== simKey(C)) loadSim(C.worn ? 'worn' : 'gear');
   }
   async function loadSim(kind) {
@@ -2322,16 +2354,20 @@
       <div class="doll-bottom">${['MAIN_HAND', 'OFF_HAND', 'RANGED'].map(t => slot(t, '')).join('')}</div>
     </div>`;
   }
-  // The talents in the game's trees (WoWSims Forever's, in talents.js), with the ranks Battle.net reports. Battle.net names
-  // the trees as Classic did ("Shadow Magic"); a talent is found by its name, or by the spell of its first rank.
-  function renderWhoTalents(card, sets) {
-    sets = sets.filter(s => s && Array.isArray(s.trees) && s.trees.length);
-    if (!sets.length) return '';
+  // A character's talent sets from Battle.net (dual spec: two), and the one its page shows: the one picked, else the active one
+  function whoSets(b) {
+    const sets = (b && Array.isArray(b.talents) ? b.talents : []).filter(s => s && Array.isArray(s.trees) && s.trees.length);
     const act = Math.max(0, sets.findIndex(s => s.active));
-    const i = sets[UI.whoSet] ? UI.whoSet : act, set = sets[i];
-    const pts = t => Math.max(0, Number(t && t.points) || 0);
-    const sum = s => s.trees.map(pts).join(' / ');
-    const trees = (typeof TALENT_TREES !== 'undefined' && TALENT_TREES[card.cls]) || null;
+    return { sets, act, i: sets[UI.whoSet] ? UI.whoSet : act };
+  }
+  const talentPts = t => Math.max(0, Number(t && t.points) || 0);
+  // A talent set in the game's trees (WoWSims Forever's, in talents.js), with the ranks Battle.net reports. Battle.net names
+  // the trees as Classic did ("Shadow Magic"); a talent is found by its name, or by the spell of its first rank.
+  // rank: by "tree:row:column"; other: talents Battle.net named that the trees don't have; full: the trees show the whole
+  // set; str: the set as WoWSims' talents string (each tree a digit per talent, in the tree's order, without the zeros at
+  // the end; the trees joined by "-"), or null when Battle.net sent too little for one
+  function whoTalentRanks(cls, set) {
+    const trees = (typeof TALENT_TREES !== 'undefined' && TALENT_TREES[cls]) || null;
     const norm = v => String(v || '').toLowerCase().replace(/[^a-z]/g, '');
     const detail = set.trees.some(t => Array.isArray(t.talents) && t.talents.length);
     const rank = new Map(), other = [];
@@ -2343,9 +2379,19 @@
         else if (y.name) other.push(y);
       }
     }
+    const full = !!trees && ((detail && rank.size > 0) || set.trees.every(t => !talentPts(t)));
+    const str = full ? trees.map((t, ti) => t[1].map(x => (rank.get(`${ti}:${x[1]}:${x[2]}`) || {}).r || 0).join('').replace(/0+$/, '')).join('-').replace(/-+$/, '') : null;
+    return { trees, rank, other, full, str };
+  }
+  function renderWhoTalents(card, b) {
+    const { sets, act, i } = whoSets(b);
+    if (!sets.length) return '';
+    const set = sets[i];
+    const sum = s => s.trees.map(talentPts).join(' / ');
+    const { trees, rank, other, full } = whoTalentRanks(card.cls, set);
     const tabs = sets.length > 1 ? `<div class="srseg" role="tablist" aria-label="Talent sets">${sets.map((s, n) => `<button type="button" role="tab" class="${n === i ? 'on' : ''}" aria-selected="${n === i}" data-act="whoset" data-i="${n}">${n === act ? 'Active' : 'Other'} set <small>${esc(sum(s))}</small></button>`).join('')}</div>` : '';
     let body;
-    if (trees && ((detail && rank.size) || set.trees.every(t => !pts(t)))) {
+    if (full) {
       body = `<div class="ttrees">${trees.map((t, ti) => {
         const p = t[1].reduce((n, x) => n + ((rank.get(`${ti}:${x[1]}:${x[2]}`) || {}).r || 0), 0);
         const rows = Math.max(...t[1].map(x => x[1])) + 1;
@@ -2358,7 +2404,7 @@
       ${other.length ? `<p class="fineprint">Also: ${other.map(y => `${esc(y.name)} ${Number(y.rank) || 0}`).join(', ')}.</p>` : ''}`;
     } else {
       const named = set.trees.flatMap(t => (t.talents || []).filter(y => y.name).map(y => `${esc(y.name)} ${Number(y.rank) || 0}`));
-      body = `<p class="tpoints">${set.trees.map(t => `<span><b>${esc(t.name)}</b> ${pts(t)}</span>`).join('')}</p>
+      body = `<p class="tpoints">${set.trees.map(t => `<span><b>${esc(t.name)}</b> ${talentPts(t)}</span>`).join('')}</p>
         <p class="fineprint">${named.length ? `Talents: ${named.join(', ')}.` : 'Battle.net only sent the points per tree.'}</p>`;
     }
     return `<section class="frame">
@@ -2403,6 +2449,102 @@
       ${rest.length ? block('Also on the wishlist', items(rest, card.spec), '') : ''}
     </section>`;
   }
+  // The Sim button on a character's page: the gear Battle.net shows, each item with its first permanent enchant (random
+  // enchantments, "of the Owl", don't come with it), and the talent set the page shows, in WoWSims for the card's spec.
+  // A dual spec whose specs have different sims gets a button for each. The frame is WSIM's (see whoSimShown).
+  const whoSimChar = (card, spec) => ({ race: card.race, cls: card.cls, spec });
+  function whoSimSpecs(card) {
+    const seen = new Set();
+    return [card.spec, card.spec2].filter(s => {
+      const page = s && SPECS[`${card.cls}-${s}`] ? simPage(whoSimChar(card, s)) : null;
+      if (!page || seen.has(page)) return false;
+      seen.add(page);
+      return true;
+    });
+  }
+  function whoSimPlan(card, b, spec) {
+    const slots = Array.from({ length: 17 }, () => null);
+    for (const x of Array.isArray(b.items) ? b.items : []) {
+      const n = x && Object.prototype.hasOwnProperty.call(BNET_SIM, x.slot) ? BNET_SIM[x.slot] : -1, id = x ? Number(x.id) : 0;
+      if (n < 0 || !(Number.isInteger(id) && id > 0)) continue;
+      const e = (Array.isArray(x.enchants) ? x.enchants : []).map(Number).find(v => Number.isInteger(v) && v > 0);
+      slots[n] = e ? { id, enchant: e } : { id };
+    }
+    const { sets, act, i } = whoSets(b);
+    const t = sets.length ? whoTalentRanks(card.cls, sets[i]) : null;
+    const talents = t ? t.str : null;
+    return {
+      spec, slots, talents, filled: slots.filter(Boolean).length,
+      set: sets.length > 1 ? (i === act ? 'active' : 'other') : '', // which of two talent sets
+      other: talents != null ? t.other.map(y => String(y.name)) : [], // talents left out: not in WoWSims' trees
+      gear: JSON.stringify(slots),
+    };
+  }
+  function renderWhoSim(card, b) {
+    const specs = whoSimSpecs(card);
+    if (!specs.length) return '';
+    const name = esc(card.name), mine = WSIM && WSIM.id === cardIdOf(card) ? WSIM : null;
+    const label = s => esc(specLabel(card.cls, s));
+    // WoWSims keeps its settings per sim, and some sims serve more than one spec (Arms and Fury: DPS Warrior)
+    const simOf = s => simPage(whoSimChar(card, s));
+    const simName = s => {
+      const on = Object.keys(SPECS).filter(k => k.startsWith(`${card.cls}-`)).map(k => k.slice(card.cls.length + 1)).filter(x => simOf(x) === simOf(s)).map(label);
+      return `${esc((SIM_SPEC[simOf(s)] || [])[1] || specLabel(card.cls, s))} sim${on.length > 1 ? ` (${on.slice(0, -1).join(', ')} and ${on[on.length - 1]})` : ''}`;
+    };
+    // what Load again loads: the card's spec on the sim shown (Fury for a sim loaded as Arms: the same link), or the card's
+    // first spec once none of its specs uses that sim
+    const again = mine ? specs.find(s => simOf(s) === simOf(mine.spec)) || specs[0] : specs[0];
+    const specGone = !!mine && simOf(again) !== simOf(mine.spec);
+    const p = whoSimPlan(card, b, again);
+    const setTxt = x => (x.set ? `the ${x.set} talent set` : 'the talents');
+    const gearChanged = mine && mine.gear !== p.gear, talChanged = mine && mine.talents !== p.talents;
+    const what = !mine
+      ? `Sim <b>${name}</b> in WoWSims, with the gear above and its enchants${p.talents != null ? `, and ${setTxt(p)} below` : '. Battle.net sent too little of the talents, so WoWSims keeps the ones it has'}.`
+      : `WoWSims below has <b>${name}</b>${specs.length > 1 || specGone ? ` as ${label(specGone ? mine.spec : again)}` : ''}: the gear (${mine.filled} of 17 slots, with its enchants) and ${mine.talents != null ? setTxt(mine) : 'the talents WoWSims already had, since Battle.net sent too little of them'}.${specGone
+        ? ` <b class="warn">${label(mine.spec)} isn't one of ${name}'s specs anymore. Load it again to sim ${label(again)}.</b>`
+        : gearChanged || talChanged ? ` <b class="warn">${talChanged && !gearChanged ? 'The page shows another talent set now.' : 'What Battle.net shows changed since.'} Load it again to update the sim.</b>` : ''}`;
+    const left = p.other.length ? ` Not in WoWSims' talent trees, so left out: ${esc(p.other.join(', '))}.` : '';
+    // WoWSims' storage is fresh for the sim: none of the card's sims loaded on characters' pages yet on this visit
+    const first = mine ? mine.first : specs.every(s => !whoSimPages.has(simOf(s)));
+    const tl = mine ? mine.talents : p.talents, sims = (mine ? [mine.spec] : specs).map(simName).join(' or ');
+    const apart = !WHO_SIM_APART
+      ? `In this browser it shares the settings your Sim tab keeps in WoWSims: ${tl != null ? `Import replaces the talents saved for its ${sims}, so untick Talents in its box to keep yours, and what else you set here (race, rotation, buffs) stays in your own sims too.` : `what you set here (race, rotation, buffs) stays in your own ${sims} too.`}`
+      : first ? "This sim keeps its settings apart from yours: it starts from WoWSims' defaults (rotation, buffs, consumables, race), and forgets them when you close or reload BiSbound."
+      : 'This sim keeps its settings apart from yours. A WoWSims sim you already used for a character here keeps what you set in it (rotation, buffs, consumables, race) until you close or reload BiSbound.';
+    const how = mine ? `WoWSims asks before it changes anything: click <b>Import</b> in its box${WHO_SIM_APART && first ? ' (and Skip tour, if it shows one)' : ''}. Set the race to ${esc((RACES[card.race] || {}).name || card.race || 'theirs')} under Settings if it isn't, and hit <b>Simulate</b>. ` : '';
+    const btn = (s, cls, text) => `<button class="btn ${cls}" data-act="whosim" data-spec="${esc(s)}">${text}</button>`;
+    return `<div class="simbar whosim">
+      <div class="simbar-text">
+        <p>${what}</p>
+        <p class="hint">${how}${apart}${left} Simulations by <a href="${SIM_URL}" target="_blank" rel="noopener">WoWSims</a>, open source.</p>
+      </div>
+      <div class="simbar-btns">
+        ${mine ? btn(again, specGone || gearChanged || talChanged ? 'glow' : 'dark', 'Load again') : ''}
+        ${specs.filter(s => !mine || s !== again).map(s => btn(s, mine ? 'dark' : '', specs.length > 1 ? `Sim as ${label(s)}` : 'Sim in WoWSims')).join('')}
+        ${mine ? `<a class="btn dark" href="${esc(mine.url)}" target="_blank" rel="noopener" title="The same sim on wowsims.com, which asks before it changes the settings you keep there">Open full screen ↗</a>
+        <button class="btn dark" data-act="whosimclose">Close the sim</button>` : ''}
+      </div>
+    </div>`;
+  }
+  async function loadWhoSim(card, b, spec) {
+    const id = cardIdOf(card), p = whoSimPlan(card, b, spec);
+    let url;
+    try { url = await simLink(whoSimChar(card, spec), p.slots, p.talents); } catch (e) { toast(`Couldn't build the sim link: ${esc(e.message)}`); return; }
+    if (UI.tab !== 'guild' || UI.who !== id) return; // left the page meanwhile
+    const frame = document.createElement('iframe');
+    frame.className = 'simframe';
+    frame.title = `WoWSims Forever: ${card.name}`;
+    frame.allow = 'clipboard-write';
+    if (WHO_SIM_APART) frame.credentialless = true; // before it loads: a storage of its own
+    frame.src = url;
+    dropWhoSim();
+    whoSimHostEl().appendChild(frame);
+    const page = simPage(whoSimChar(card, spec)), first = !whoSimPages.has(page);
+    whoSimPages.add(page);
+    WSIM = { id, spec, url, frame, filled: p.filled, set: p.set, talents: p.talents, gear: p.gear, first };
+    render();
+    frame.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  }
   function renderWho() {
     const card = whoCard(UI.who);
     const from = UI.whoFrom && UI.whoFrom.ev && G.events.find(e => e.id === UI.whoFrom.ev);
@@ -2425,9 +2567,9 @@
       <div class="frame-title"><span style="color:${classColor(card.cls)}">${name}</span><small>${lvl ? `Level ${lvl} ` : ''}${esc((RACES[card.race] || {}).name || '')} ${esc((CLASSES[card.cls] || {}).name || '')} · ${esc(specLabel(card.cls, card.spec))}${card.spec2 && SPECS[`${card.cls}-${card.spec2}`] ? ` / ${esc(specLabel(card.cls, card.spec2))}` : ''}${m ? ` · ${esc(m.name)} ${memberChip(m)}` : ''}</small></div>
       ${back}${note}
       ${card.updatedAt ? `<p class="muted whoupd">${cardUpdated(card, 'Roster card updated')}.</p>` : ''}
-      ${b ? renderWhoGear(card, b, pc) : ''}
+      ${b ? renderWhoGear(card, b, pc) + renderWhoSim(card, b) : ''}
     </section>
-    ${b && Array.isArray(b.talents) ? renderWhoTalents(card, b.talents) : ''}
+    ${b ? renderWhoTalents(card, b) : ''}
     ${renderWhoNeeds(card, pc)}`;
   }
 
@@ -4084,6 +4226,11 @@
     whoset(b) { UI.whoSet = Number(b.dataset.i) || 0; render(); },
     whoall(b) { UI.whoAll = !!b.dataset.v; render(); },
     whoretry() { const card = whoCard(UI.who); if (card) { whoLoad(card, true); render(); } },
+    whosim(b) {
+      const card = whoCard(UI.who), w = card ? WHO.get(cardIdOf(card)) : null, body = w && w.status === 200 ? w.body : null;
+      if (card && body && whoSimSpecs(card).includes(b.dataset.spec)) loadWhoSim(card, body, b.dataset.spec);
+    },
+    whosimclose() { dropWhoSim(); render(); },
     evview(b) { UI.evView = b.dataset.v; UI.gsel = null; render(); },
     lootview(b) { UI.lootView = b.dataset.v; render(); },
     gargul(b) { copyField(b.dataset.for, 'Copied for Gargul. In the game: <b>/gl sr</b>, paste it and click Import.'); },
@@ -5024,6 +5171,7 @@
   }
   function setGuild(gid) {
     if (gid === G.gid && (gid || !G.removed)) return;
+    dropWhoSim(); // a guildmate's sim goes with the guild: sign-out, another account, another guild
     stopAll(gsubs); stopAll(gApprovedSubs);
     Object.assign(G, { gid, guild: null, me: null, meKnown: false, members: [], cards: [], events: [], signups: [], away: {}, comps: {}, reserves: [], invite: null, approved: false, officer: false, raider: false, noRaider: false, removed: false, publishSoon: false, wait: new Set() });
     if (!gid || !fb || !cloud.user) return;

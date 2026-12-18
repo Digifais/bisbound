@@ -5,20 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Privacy · BiSbound</title>
   <meta name="theme-color" content="#0b0910">
-  <link rel="icon" type="image/svg+xml" href="icon.svg?v=140">
-  <link rel="icon" type="image/png" sizes="32x32" href="icon-32.png?v=140">
-  <link rel="icon" type="image/png" sizes="64x64" href="icon-64.png?v=140">
-  <link rel="apple-touch-icon" href="apple-touch-icon.png?v=140">
+  <link rel="icon" type="image/svg+xml" href="icon.svg?v=141">
+  <link rel="icon" type="image/png" sizes="32x32" href="icon-32.png?v=141">
+  <link rel="icon" type="image/png" sizes="64x64" href="icon-64.png?v=141">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png?v=141">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;900&family=Alegreya+SC:wght@500;700&family=Alegreya:ital,wght@0,400;0,500;0,700;1,400&family=Marcellus&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=140">
+  <link rel="stylesheet" href="style.css?v=141">
 </head>
 <body>
   <div class="wrap">
     <div class="brand"><img src="icon-64.png?v=13" alt="" width="30" height="30"><span>BiSbound</span><small>for WoW: Forever</small></div>
     <section class="frame privacy">
-      <div class="frame-title">Privacy<small>Last changed December 16, 2026</small></div>
+      <div class="frame-title">Privacy<small>Last changed December 18, 2026</small></div>
 
       <p>BiSbound is a free, fan-made tool for the WoW: Forever guild High Grade Slackers (EU), run by <a href="https://github.com/Digifais">Digifais</a>. It is not affiliated with or endorsed by Blizzard Entertainment or Wowhead. This page says what the site keeps about you, where, for how long, and how to have it deleted.</p>
 
@@ -26,7 +26,7 @@
       <ul>
         <li><b>Your Battle.net account.</b> When you sign in, Battle.net tells the site your account number (your account here is named after it) and your BattleTag. The site never sees your Battle.net password: you type it on Battle.net's own site.</li>
         <li><b>What you enter.</b> Your characters (name, race, class, spec, region), the gear you tick, your wishlist, notes, checklist and raid settings.</li>
-        <li><b>Data from Battle.net.</b> When you sign in, the list of WoW: Forever characters on your account. When you add or sync a character: the gear it wears, its portrait, its level and its rank in the guild (the guild roster shows ranks the guild named, such as Raider). Its talents are read once to fill in the spec, and not kept. When someone in your guild opens one of your characters' page, the site asks Battle.net for that character's worn gear, portrait, level and talents to show them there, and doesn't save them. Every hour, unless you turn it off under Settings → Guild roster, the site also asks Battle.net what your characters on the guild roster wear, while you're away: it keeps that as your characters' Battle.net data, ticks that gear on your lists and updates their progress in the guild, as the sync button would.</li>
+        <li><b>Data from Battle.net.</b> When you sign in, the list of WoW: Forever characters on your account. When you add or sync a character: the gear it wears, its portrait, its level and its rank in the guild (the guild roster shows ranks the guild named, such as Raider). Its talents are read once to fill in the spec, and not kept. When someone in your guild opens one of your characters' page, the site asks Battle.net for that character's worn gear, portrait, level and talents to show them there, and doesn't save them. Its Sim button puts that gear and those talents in the link that opens WoWSims there, as the Sim tab does with your own gear. Every hour, unless you turn it off under Settings → Guild roster, the site also asks Battle.net what your characters on the guild roster wear, while you're away: it keeps that as your characters' Battle.net data, ticks that gear on your lists and updates their progress in the guild, as the sync button would.</li>
         <li><b>The guild check.</b> BiSbound is only for members of High Grade Slackers. When you sign in, the site asks Battle.net which guild your characters on that region are in, and their rank in it. It keeps only the result, for 14 days, in your sign-in: whether you're in the guild, whether your rank makes you guild leader, officer or member, whether it makes you a Raider (who see the calendar's Raiders-only events), and the name of the character it found. After 14 days you sign in again and it checks again.</li>
         <li><b>In the guild.</b> Your name in the guild (the character the guild check found, or the name you give as a guest), whether you're guild leader, officer, member or guest, your characters' name, race, class, spec and progress, what they still need, their wishlist, how many of their worn items are enchanted (as Battle.net last saw them, or the guide's enchants you ticked) and how many raid checklist items you've ticked, your raid sign-ups (and whether officers marked you a no-show), the items you soft-reserve for a raid, the raid group officers put you in, and the days you mark yourself away (with your note). Your guild sees these, and on your characters' pages what Battle.net shows of them: the gear they wear and their talents (what the game's armory shows anyway). It doesn't see your BattleTag. If an officer blocks you, that note stays until an officer lets you back in, also after you delete your data.</li>
         <li><b>Discord, if you link it.</b> The guild's Discord bot posts the guild's events in its Discord channel (Raiders-only events in a channel for Raiders), with the names of the characters signed up and their sign-up answers, and its reminders mention players by their Discord account. If you have a BiSbound account and link your Discord account to it (a sign-up button there asks for it, and you confirm it here), the site keeps your Discord account number and name, which BiSbound account it belongs to, and when you last signed in here. The bot uses it to sign you up when you click its buttons. Officers see who linked an account. Officers who plan events from Discord: the event they are writing, under their Discord account number, until they add, save or cancel it, or the next morning (about a day at most).</li>
@@ -41,7 +41,7 @@
         <li>A small <b>Cloudflare Worker</b> passes the sign-in, the guild check and character requests between this site and Battle.net, and runs the guild's Discord bot, which looks up the characters of players who sign up without a BiSbound account and checks the guild roster for them once a day. It keeps nothing itself: what the bot keeps, those players' Battle.net ids included, is in Firebase, where only the bot can read the ids. Once a day it deletes Battle.net data that is past its 30 days.</li>
         <li><b>GitHub</b> runs the update of the guides, twice a day, and of the guild roster, every hour. For the roster it signs in through the Worker, may read your characters on the roster (unless you turned it off), and saves only their Battle.net data and their progress in the guild. It keeps nothing itself.</li>
         <li><b>Discord</b> shows the bot's posts and reminders in the guild's Discord server, and requests to sign up without a BiSbound account in the officers' private channel. It passes your clicks on the bot's buttons, and what you type in its forms, to the Worker (with your Discord account number and name).</li>
-        <li>The pages load fonts from <b>Google Fonts</b>, item tooltips and icons from <b>Wowhead</b>, character pictures and icons from <b>Battle.net</b>, and the sim on the Sim tab from <b>WoWSims</b>. Like any site you load something from, they see your IP address.</li>
+        <li>The pages load fonts from <b>Google Fonts</b>, item tooltips and icons from <b>Wowhead</b>, character pictures and icons from <b>Battle.net</b>, and the sim on the Sim tab and on characters' pages from <b>WoWSims</b>. Like any site you load something from, they see your IP address.</li>
       </ul>
 
       <h3 class="sub-h">How long</h3>
