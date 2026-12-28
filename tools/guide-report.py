@@ -41,27 +41,31 @@ def main():
         return '[%s](%s/item=%s)' % (name(i).replace('[', '(').replace(']', ')'), WH, i)
 
     def changes(old_items, new_items):
-        # an item can be on a list twice, once for each faction (BiS for the one that can't wear the set's item)
+        # an item can be on a list twice, once for each faction (BiS for the one that can't wear the set's item): when it
+        # was or is, it's compared faction by faction
+        twice = {(it['id'], it['slot']) for items in (old_items, new_items) for it in items
+                 if sum((x['id'], x['slot']) == (it['id'], it['slot']) for x in items) > 1}
         def by_key(items):
-            seen = [(it['id'], it['slot']) for it in items]
-            return {(it['id'], it['slot']) + ((it.get('fac'),) if seen.count((it['id'], it['slot'])) > 1 else ()): it for it in items}
+            return {(it['id'], it['slot'], f): dict(it, fac=f) if f else it for it in items
+                    for f in ((it.get('fac') or 'AH') if (it['id'], it['slot']) in twice else ('',))}
         before, after = by_key(old_items), by_key(new_items)
+        slot = lambda k: SLOTS.get(k[1], k[1]) + {'A': ', Alliance', 'H': ', Horde', '': ''}[k[2]]
         lines = []
         for k, it in after.items():
             if k not in before:
-                lines.append('- **Added:** %s (%s, %s)' % (link(it['id']), SLOTS.get(it['slot'], it['slot']), it['r']))
+                lines.append('- **Added:** %s (%s, %s)' % (link(it['id']), slot(k), it['r']))
         for k, it in before.items():
             if k not in after:
-                lines.append('- **Removed:** %s (%s, was %s)' % (link(it['id']), SLOTS.get(it['slot'], it['slot']), it['r']))
+                lines.append('- **Removed:** %s (%s, was %s)' % (link(it['id']), slot(k), it['r']))
         for k, it in after.items():
             was = before.get(k)
             if not was:
                 continue
             if was['r'] != it['r']:
-                lines.append('- **Rank:** %s (%s): %s → %s' % (link(it['id']), SLOTS.get(it['slot'], it['slot']), was['r'], it['r']))
+                lines.append('- **Rank:** %s (%s): %s → %s' % (link(it['id']), slot(k), was['r'], it['r']))
             elif {**was, 'r': None} != {**it, 'r': None}:
                 what = [w for w, f in (('where it comes from', 'src'), ('note', 'note'), ('faction', 'fac')) if was.get(f) != it.get(f)]
-                lines.append('- **Changed:** %s (%s): %s' % (link(it['id']), SLOTS.get(it['slot'], it['slot']), ', '.join(what) or 'details'))
+                lines.append('- **Changed:** %s (%s): %s' % (link(it['id']), slot(k), ', '.join(what) or 'details'))
         return lines
 
     broken, sections = [], []
@@ -97,7 +101,8 @@ def main():
         if key not in old_g:
             sections.append('### %s %s\nNew guide: [%s](%s), %d items.' % (new_g[key]['spec'], new_g[key]['cls'].title(), key, new_g[key]['guide'], len(new_g[key]['items'])))
 
-    meta_changed = sorted(i for i, m in new_m['item'].items() if i in old_m['item'] and old_m['item'][i] != m)
+    # ('f', an item's faction, doesn't come from Wowhead, and the lists' own lines say it)
+    meta_changed = sorted(i for i, m in new_m['item'].items() if i in old_m['item'] and {**old_m['item'][i], 'f': None} != {**m, 'f': None})
     other_meta = any(new_m.get(k) != old_m.get(k) for k in ('npc', 'zone', 'quest', 'spell', 'currency'))
     problems = [l.lstrip('! ') for l in log if l.startswith('!')]
     held, why = {}, {}  # build-gear.py's "~ <guide>: held back since <day>: <why>" lines
@@ -107,6 +112,7 @@ def main():
             held[k], _, why[k] = rest.partition(': ')
     today = datetime.datetime.now(datetime.timezone.utc).date()
     stale = [k for k, since in held.items() if (today - datetime.date.fromisoformat(since)).days >= STALE]
+    sides = held.pop('WoWSims', None)  # its item database: who can wear an item
     if len(held) * 3 >= len(new_g):
         broken.append('%d of the %d guides can\'t be read: Wowhead changed its pages, or blocks the build (%s)'
                       % (len(held), len(new_g), '; '.join(sorted(set(why.values())))[:200]))
@@ -117,7 +123,7 @@ def main():
     else:
         if sections:
             n = len({x.split('\n', 1)[0].split(',')[0] for x in sections})
-            report.append('Wowhead changed %d guide%s since the gear lists were last built. **The guide check merges this '
+            report.append('The gear lists of %d guide%s changed. **The guide check merges this '
                           'pull request itself, which publishes the new lists on the site.**' % (n, '' if n == 1 else 's'))
             report += sections
         if meta_changed or other_meta:
@@ -128,6 +134,8 @@ def main():
         report.append('### Held back\nThese guides couldn\'t be read well enough this time, so they keep the lists they had. Every '
                       'run tries them again:\n\n' + '\n'.join('- %s %s, since %s: %s' % (new_g[k]['spec'], new_g[k]['cls'].title(), since, why.get(k, '?'))
                                                           for k, since in held.items()))
+    if sides:
+        report.append('### WoWSims\nIts item database couldn\'t be used, so who can wear an item stays as it was. Every run tries again. Since %s: %s' % (sides, why['WoWSims']))
     if problems:
         report.append('### No Wowhead page yet\nThe guides name these, but Wowhead has no page for them. They join the lists by '
                       'themselves once it does:\n\n' + '\n'.join('- ' + p for p in problems[:30])
@@ -141,7 +149,7 @@ def main():
         if len(text) > LONGEST:
             text = report[0] + '\n\n' + '\n'.join('- %s: %d changes' % (x.split('\n', 1)[0].lstrip('# '), sum(l.startswith('- **') for l in x.splitlines()))
                                                  for x in report[1:] if x.startswith('### ') and '- **' in x) + note % (n, '') + '\n'
-            text += ''.join('\n' + x + '\n' for x in report[1:] if x.startswith(('### Held back', '### No Wowhead')))
+            text += ''.join('\n' + x + '\n' for x in report[1:] if x.startswith(('### Held back', '### WoWSims', '### No Wowhead')))
     open(out, 'w', encoding='utf-8').write(text[:LONGEST])
 
     changed = not broken and bool(sections or meta_changed or other_meta)

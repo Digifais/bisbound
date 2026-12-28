@@ -6,7 +6,9 @@ Usage:  python3 -I tools/build-gear.py <cache-dir>
 Downloads every spec's BiS guide, reads the ranked gear tables from the guide
 markup, and looks up each item's real slot, each boss's zone and each zone's
 type through Wowhead's tooltip API. A raid boss Wowhead has no map for gets its
-raid from the raids' loot in loot.js (tools/build-loot.py). Results are cached
+raid from the raids' loot in loot.js (tools/build-loot.py). Who can wear an item,
+and which one the other faction has in its place, comes from WoWSims Forever's
+item database (github.com/wowsims/forever, MIT). Results are cached
 in <cache-dir>, so a second run is quick. Only the standard library is used.
 """
 import bisect, json, os, re, sys, time, urllib.request, concurrent.futures as cf
@@ -80,6 +82,11 @@ HORDE_FACTIONS = {510, 729, 889, 76, 81, 68, 530, 911}
 ALLIANCE_FACTIONS = {509, 730, 890, 72, 47, 69, 54}
 HORDE_WORDS = re.compile(r'orgrimmar|thunder bluff|undercity|darkspear|frostwolf|defiler|outrider|high warlord|^raider |\bhorde\b')
 ALLIANCE_WORDS = re.compile(r'ironforge|stormwind|darnassus|gnomeregan|stormpike|silverwing|highlander|arathor|theramore|^sentinel\'s|grand marshal|\balliance\b')
+# PvP rank gear is one side's, and the rank says whose: in the item's name ("Premier Marshal's Plate Shoulderguards") or its
+# set's ("Premier Luminous Gauntlets": "Lieutenant Commander's Aegis"). A plain Sergeant is on both sides.
+HORDE_RANK = re.compile(r"^(?:premier )?(?:(?:first|senior) sergeant|(?:stone|blood) guard|legionnaire|centurion|champion|(?:lieutenant )?general|(?:high )?warlord)'s ", re.I)
+ALLIANCE_RANK = re.compile(r"^(?:premier )?(?:master sergeant|sergeant major|knight-(?:lieutenant|captain|champion)|lieutenant commander|(?:field |grand )?marshal)'s ", re.I)
+WOWSIMS_DB = 'https://raw.githubusercontent.com/wowsims/forever/master/assets/database/db.json'  # tools/build-loot.py reads it too
 RANK_VALUE = {'BiS': 5, 'Great': 4, 'Good': 3, 'Option': 2, 'Pre-raid': 1.5, 'Situational': 1}  # data.js RANKS
 PRE_RAID = re.compile(r'pre[- ]?raid', re.I)  # a guide tab or gear set for pre-raid gear
 # The Warlock guides' rank column: a grade (BiS, Great, Good, Optional: within 0.1%, 0.4%, 0.8%, 1.5% of the Raid BiS
@@ -613,7 +620,63 @@ def npc_kind(id_, d):
     return None
 
 
+def rank_side(name):
+    return 'H' if HORDE_RANK.search(name or '') else 'A' if ALLIANCE_RANK.search(name or '') else None
+
+
+def item_sides():
+    """Who can wear an item: {id: 'A', 'H' or '' (anyone)}, and the other side's same item: {id: id}, from WoWSims' item
+    database: its faction limit, a PvP rank, or who sells it. An item it doesn't settle is left out: one from a quest (its
+    side there may be Classic's: Forever gave class quests to more races) and one without a source. The answer is
+    kept with the tooltips: what the database no longer says stays as it was, and all of it does when the database can't be
+    read or suddenly contradicts it, as an item doesn't change sides."""
+    last, path = os.path.join(CACHE, 'tt', 'sides.json'), os.path.join(CACHE, 'loot', 'wowsims-db.json')
+    *was, since = json.load(open(last, encoding='utf-8')) if os.path.exists(last) else [None]
+    was = [{int(i): v for i, v in x.items()} for x in was]
+    def keep(side, twin, since):
+        os.makedirs(os.path.dirname(last), exist_ok=True)
+        with open(last + '.new', 'w', encoding='utf-8') as out: json.dump([side, twin, since], out)
+        os.replace(last + '.new', last)
+    AH = {1: 'A', 2: 'H'}
+    try:
+        side, alike = {}, {}
+        for d in json.loads(fetch(WOWSIMS_DB, path))['items']:
+            src = [(k, v) for x in d.get('sources') or [] for k, v in x.items()]
+            kinds = {k for k, _ in src}
+            f = AH.get(d.get('factionRestriction'))
+            if not f and 'pvp' in kinds and not d.get('randomSuffixOptions'):  # not the green "Warlord's Axe"
+                f = rank_side(d['name']) or rank_side(d.get('setName'))
+            if not f and kinds - {'pvp'} and 'quest' not in kinds:
+                who = {AH.get(v.get('faction'), '' if v.get('npcId') == REALS_NPC else '?') if k == 'soldBy' else AH.get(v.get('factionId'), '') if k == 'rep' else ''
+                       for k, v in src if k != 'pvp'}
+                f = who.pop() if len(who) == 1 else '' if who >= {'A', 'H'} or '' in who else '?'
+            if f in ('A', 'H', ''): side[d['id']] = f
+            o = (d.get('scalingOptions') or {}).get('0') or {}
+            what = [o.get(k) for k in ('stats', 'weaponDamageMin', 'weaponDamageMax')] + [sorted(re.sub(r' \(\d+\)$', '', e.get('buffName') or '') for e in d.get('itemEffects') or [])]
+            if f in ('A', 'H') and any(what):  # the same stats, effects, slot, kind, quality and level
+                what += [o.get('ilvl')] + [d.get(k) for k in ('type', 'armorType', 'weaponType', 'handType', 'rangedWeaponType', 'weaponSpeed', 'quality', 'classAllowlist')]
+                alike.setdefault(json.dumps(what, sort_keys=True), {'A': [], 'H': []})[f].append(d['id'])
+        twin = {i: j for g in alike.values() if len(g['A']) == len(g['H']) == 1 for i, j in (g['A'] + g['H'], g['H'] + g['A'])}
+        if min(list(side.values()).count(f) for f in 'AH') < 200 or len(twin) < 200: raise ValueError('hardly any item has a side')
+        if was:
+            moved = sum(new.get(i, x) != x for old, new in zip(was, (side, twin)) for i, x in old.items())
+            if moved * 20 > sum(map(bool, was[0].values())): raise ValueError('it says something else now for %d items' % moved)
+            side = {**was[0], **side}
+            twin = {**{i: j for i, j in was[1].items() if i not in twin and j not in twin and {side[i], side[j]} == {'A', 'H'}}, **twin}
+        keep(side, twin, None)
+    except Exception as e:  # as it was last time
+        if os.path.exists(path): os.remove(path)
+        why = str(e) or type(e).__name__
+        if not was: raise RuntimeError('WoWSims\' item database can\'t be used, and there\'s no earlier answer, so the lists stay as they are: ' + why)
+        side, twin = was
+        since = since or time.strftime('%Y-%m-%d', time.gmtime())
+        keep(side, twin, since)
+        print('~ WoWSims: held back since %s: %s' % (since, why), file=sys.stderr)
+    return side, twin
+
+
 def item_faction(name, tooltip):
+    """The side of an item WoWSims doesn't know: from its tooltip and its name."""
     fids = {int(x) for x in re.findall(r'faction=(\d+)', tooltip or '')}
     if fids & HORDE_FACTIONS and not fids & ALLIANCE_FACTIONS: return 'H'
     if fids & ALLIANCE_FACTIONS and not fids & HORDE_FACTIONS: return 'A'
@@ -622,7 +685,9 @@ def item_faction(name, tooltip):
         r = races.group(1).lower()
         if re.search(r'orc|undead|tauren|troll', r) and not re.search(r'human|dwarf|night elf|gnome', r): return 'H'
         if re.search(r'human|dwarf|night elf|gnome', r) and not re.search(r'orc|undead|tauren|troll', r): return 'A'
+    if 'Binds when equipped' in (tooltip or ''): return None  # anyone can trade for it ("The Lion Horn of Stormwind")
     n = (name or '').lower()
+    if n.startswith('premier '): return rank_side(name)
     if HORDE_WORDS.search(n) and not ALLIANCE_WORDS.search(n): return 'H'
     if ALLIANCE_WORDS.search(n) and not HORDE_WORDS.search(n): return 'A'
     return None
@@ -751,6 +816,7 @@ def main():
     # (Tooltip text such as "Requires Stormpike Guard" is not enough: many Alterac Valley rewards are sold to both sides.)
     pair_fac = {}
     held = {}  # a guide that couldn't be read: why
+    side_of, twin = item_sides()
     old_specs, old_meta = old_js('gear.js', 'SPECS'), old_js('meta.js', 'META')
     def read_guide(key):
         md, updated = guide_markup(key)
@@ -853,7 +919,7 @@ def main():
             row = row + 1 if isinstance(e, NoAnswer) else 0
 
     print(f'items={len(item_ids)} npcs={len(npc_ids)} quests={len(quest_ids)}', file=sys.stderr)
-    items = fetch_all('item', item_ids | ench_ids['item'] | EXTRA_ITEMS)
+    items = fetch_all('item', item_ids | {twin[i] for i in item_ids if i in twin} | ench_ids['item'] | EXTRA_ITEMS)
     npcs = fetch_all('npc', npc_ids)
     bosses = raid_bosses()
     npc_zones = {i: npc_zone(i, d, bosses) for i, d in npcs.items() if d}
@@ -873,9 +939,12 @@ def main():
             tt = d.get('tooltip') or ''
             meta['item'][i] = {'n': d.get('name', ''), 'q': d.get('quality', 1), 'i': re.sub(r'[^a-z0-9_-]', '', (d.get('icon') or 'inv_misc_questionmark').lower()),
                                's': slot or '', 't': sub, 'boe': 1 if 'Binds when equipped' in tt else 0}
-            f = item_faction(d.get('name'), tt)
+            f = side_of[i] if i in side_of else item_faction(d.get('name'), tt)
             if f: meta['item'][i]['f'] = f
     add_items(items)
+    def wearer(i, named=None):
+        """The one side that can wear an item: WoWSims' answer, else what a guide says (a row's icon, a pair), else the tooltip's."""
+        return (side_of[i] or None) if i in side_of else named or pair_fac.get(i) or (meta['item'].get(i) or {}).get('f')
     for i, d in npcs.items():
         if d: meta['npc'][i] = {'n': d.get('name', ''), 'z': npc_zones.get(i, 0)}
     for i, d in zones.items():
@@ -936,7 +1005,7 @@ def main():
             if row['tab']: in_tabs.setdefault(k, []).append((RANK_VALUE[row['r']], row['tab'], row['base']))
             entry = {'id': row['id'], 'slot': slot, 'r': row['r'], 'src': src}
             if row['note']: entry['note'] = row['note']
-            fac = row['fac'] or pair_fac.get(row['id']) or m.get('f')
+            fac = wearer(row['id'], row['fac'])
             if fac: entry['fac'] = fac
             if k not in best or RANK_VALUE[row['r']] > RANK_VALUE[best[k]['r']]:
                 best[k] = entry
@@ -1108,41 +1177,64 @@ def main():
         rows = raw[key][0]
         in_sets = {i for _, its in sets for i, *_ in its}
         if kind == 'pre': rows = [r for r in rows if r['id'] in in_sets or not raid_only(r['id'])]
-        fac = lambda i: next((r['fac'] for r in rows if r['id'] == i and r['fac']), None) or pair_fac.get(i) or (meta['item'].get(i) or {}).get('f')
+        # an item a table names for one side only: the other side's own comes right after it, with the same grade
+        no_side = lambda t: ', '.join(p for p in re.split(r'\s*[,;·()]\s*', t) if p and not re.search('alliance|horde', p, re.I)) if re.search('alliance|horde', t, re.I) else t
+        ours = {}  # this guide's own source for an item
+        for r in raw[key][0]:
+            if r['src']['k'] not in ('other', 'container'): ours.setdefault(r['id'], r['src'])
+        def mirror(r):
+            j = twin.get(r['id'])
+            return [dict(r, id=j, fac=None, cell=[], note=no_side(r['note']), label=no_side(r['label']),
+                         src=dict(ours.get(j) or known.get(j) or {'k': 'pvp' if r['src']['k'] == 'pvp' else 'rep'}))] if meta['item'].get(j) else []
+        named = {(r['tbl'], r['id']) for r in rows}
+        rows = [x for r in rows for x in [r] + (mirror(r) if (r['tbl'], twin.get(r['id'])) not in named else [])]
+        fac = lambda i: wearer(i, next((r['fac'] for r in rows if r['id'] == i and r['fac']), None))
         ids_here = {r['id'] for r in rows}
         # a planner's item named like one the tables list, and no raid drop, is that item (Arms' planner wears the crafted
         # "Shoulders of Glory" where its table picks the raid drop of that name)
         by_name = {(meta['item'].get(r['id']) or {}).get('n'): r['id'] for r in rows}
-        same = lambda i: i if i in ids_here or is_raid(i) else by_name.get((meta['item'].get(i) or {}).get('n') or GUIDE_NAMES.get(i), i)
+        same = lambda i: i if i in ids_here or is_raid(i) or twin.get(i) in ids_here else by_name.get((meta['item'].get(i) or {}).get('n') or GUIDE_NAMES.get(i), i)
         # (an item Wowhead has no page for can't be shown: the tables' best takes its slot, below)
         has_page = lambda i: bool(meta['item'].get(same(i)))
         main = [(same(i), s, src) for i, s, src in sets[0][1] if has_page(i)] if sets else []
         others = sets[1:]
         side = lambda n: next((f for f in ('alliance', 'horde') if f in n.lower()), None)
+        joined = False
         for n, its in list(others):  # "Raid BiS Alliance" and "Raid BiS Horde": both factions' own set
             if side(sets[0][0]) and side(n) and side(n) != side(sets[0][0]):
                 main += [(same(i), s, src) for i, s, src in its if has_page(i) and same(i) not in {i for i, *_ in main}]
                 others.remove((n, its))
+                joined = True
         best = {(i, slot_of(i, s)) for i, s, _ in main}
+        if not joined: best |= {(twin[i], slot_of(twin[i], s)) for i, s, _ in main if meta['item'].get(twin.get(i))}
         mates = {}  # an item -> the other faction's half of its pair, in the same cell
         for r in rows:
             for j in r['cell']:
                 if fac(r['id']) and fac(j) and fac(j) != fac(r['id']): mates.setdefault(r['id'], set()).add(j)
+        for i in ids_here | {i for i, *_ in main}:
+            if i in twin: mates.setdefault(i, set()).add(twin[i])
         variant = {}  # an item of another set (a build, a budget): the first that wears it
         for n, its in others:
             for i, s, _ in its:
-                for j in [same(i), *mates.get(same(i), ())]:
+                for j in [same(i), *mates.get(same(i), ()), twin.get(same(i))]:
                     if meta['item'].get(j): variant.setdefault((j, slot_of(j, s)), re.sub(r'\s+', ' ', n).strip())
         pre_main = {i for i, *_ in (kinds_of[key]['pre'][0][1] if kinds_of[key]['pre'] else [])}
+        pre_main |= {twin[i] for i in pre_main if i in twin}
 
         def synth(i, s, src):
-            pvp = re.search(r'\(Rank \d+\)', (items.get(i) or {}).get('tooltip') or '')
+            pvp = re.search(r'\(Rank \d+\)', (items.get(i) or {}).get('tooltip') or '') or (meta['item'].get(i) or {}).get('n', '').startswith('Premier ')
             return {'id': i, 'sec': '', 'sslot': s, 'r': 'BiS', 'note': '', 'tab': None, 'base': None, 'fac': None, 'cell': [], 'tbl': -1,
                     'row': -1, 'grade': 5, 'cond': False, 'pre_mark': False, 'pre_only': '', 'label': '',
                     'src': parse_source(src) if src else dict(known[i]) if i in known else {'k': 'pvp'} if pvp else {'k': 'other'}}
-        out_rows = [synth(i, s, src) for i, s, src in main if not any(r['id'] == i and slot_of(i, r['sslot']) == slot_of(i, s) for r in rows)]
+        in_slot = {(r['id'], slot_of(r['id'], r['sslot'])) for r in rows}
+        out_rows = []
+        for i, s, src in main:
+            for x in [synth(i, s, src)] + mirror(synth(i, s, src)):
+                if (x['id'], slot_of(x['id'], s)) not in in_slot: in_slot.add((x['id'], slot_of(x['id'], s))); out_rows.append(x)
         for n, its in others:
-            out_rows += [synth(same(i), s, src) for i, s, src in its if has_page(i) and same(i) not in ids_here and same(i) not in {r['id'] for r in out_rows}]
+            for i, s, src in its:
+                for x in [synth(same(i), s, src)] + mirror(synth(same(i), s, src)) if has_page(i) else []:
+                    if x['id'] not in ids_here and x['id'] not in {r['id'] for r in out_rows}: out_rows.append(x)
         out_rows += graded(rows, kind)
 
         # Every slot has its BiS, for both factions: where the set leaves a slot open or wears one faction's item, the
@@ -1228,7 +1320,8 @@ def main():
         kinds, old = kinds_of[key], old_specs.get(key) or {}
         if not kinds['raid'] and not kinds['pre']: raise ValueError('none of its gear sets can be read')
         if len(rows) < 20: raise ValueError('only %d rows in its ranking tables' % len(rows))
-        lost = [i for i in {r['id'] for r in rows} | {i for k in kinds.values() for _, its in k for i, *_ in its} if ('item', i) in failed]
+        lost = {r['id'] for r in rows} | {i for k in kinds.values() for _, its in k for i, *_ in its}
+        lost = [i for i in lost | {twin[i] for i in lost if i in twin} if ('item', i) in failed]
         for r in rows:
             npc = r['src'].get('npc')
             zone = r['src'].get('zone') or (meta['npc'].get(npc) or {}).get('z')
