@@ -1,7 +1,8 @@
 # Twice a day: download the Wowhead WoW: Forever BiS guides, rebuild gear.js and meta.js, and the raids' loot list (loot.js,
 # from softres.it and WoWSims) that the Sim tab ranks. When the gear lists or the loot changed,
 # open a pull request that says what changed and merge it straight away, which publishes the new lists (the pull request
-# stays as the record). When a guide couldn't be read, nothing changes and the run fails instead.
+# stays as the record). A guide that can't be read keeps the lists it had and is tried again next time, while the others go
+# on. The run only fails, so GitHub tells the owner, when a guide has been stuck for days or most can't be read.
 # Needs, once: Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and approve pull requests".
 name: Check the Wowhead guides
 
@@ -22,6 +23,9 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash # with pipefail: a build that crashes fails the run, though its output goes through tee
     steps:
       - uses: actions/checkout@v4
 
@@ -52,6 +56,7 @@ jobs:
           # the build above read the old loot list: with a new one, build them again (the guides and tooltips are in
           # .cache now, so nothing more is downloaded), or the change would show up 12 hours later as a guide change.
           if ! git diff --quiet -- loot.js; then
+            git checkout -- gear.js meta.js # it compares with the lists on the site, not with the first build's
             python3 -I tools/build-gear.py .cache 2>&1 | tee "$RUNNER_TEMP/build.log"
           fi
 
@@ -84,8 +89,9 @@ jobs:
           TITLE: "${{ steps.report.outputs.changed == 'true' && 'Wowhead guides changed: update the gear lists' || 'Raid loot changed: update the loot list' }}"
         run: |
           pr=$(gh pr list --head "$BRANCH" --state all --json number,state --jq '.[0] // empty | "\(.number) \(.state)"')
-          # The same lists as the last pull request (still open, or closed without merging): nothing new to say.
-          if [ -n "$pr" ] && git fetch -q origin "$BRANCH" && git diff --quiet FETCH_HEAD -- gear.js meta.js loot.js; then
+          # The same lists as a pull request someone closed without merging: they said no. (One that's still open, as its merge
+          # failed, goes on to be merged below; one that was merged is history: a new one follows.)
+          if [ "${pr#* }" = CLOSED ] && git fetch -q origin "$BRANCH" && git diff --quiet FETCH_HEAD -- gear.js meta.js loot.js; then
             echo "Same lists as pull request #${pr% *} (${pr#* }): nothing new."
             exit 0
           fi
@@ -114,3 +120,9 @@ jobs:
           done
           # and have the site rebuilt, in case a merge made with this workflow's token doesn't start that by itself
           gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" > /dev/null || echo "::warning::Couldn't start the site's rebuild: it happens with the next push."
+
+      - name: Say so when a guide has been stuck for days
+        if: steps.report.outputs.stale != ''
+        run: |
+          echo "::error::These guides have been held back for days, so their lists are getting old: ${{ steps.report.outputs.stale }}. The other guides are up to date."
+          exit 1

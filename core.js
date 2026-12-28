@@ -28,7 +28,12 @@ const CORE = (() => {
   // Which list a character follows (c.list): 'pre', or a raid list of its spec ('p1': Phase 1). A spec without that raid
   // list (an off spec, say) follows the pre-raid list.
   const raidLists = c => (SPECS[specKey(c)] || {}).raids || {};
-  const listOf = c => (c.list && c.list !== 'pre' && raidLists(c)[c.list] ? c.list : 'pre');
+  // A raid list under another key than the one the character remembers is still its raid list: two hunter guides' key went
+  // from 'raid' to 'p1' on 24 December 2026, which moved everyone on them back to the pre-raid list.
+  const listOf = c => {
+    const keys = Object.keys(raidLists(c));
+    return !c.list || c.list === 'pre' || !keys.length ? 'pre' : keys.includes(c.list) ? c.list : keys[0];
+  };
   const factionOf = c => RACES[c.race].faction;
   // A quest source that names one quest per faction (fq: Bloodseeker's "Hero of the Stormpike" and "Hero of the
   // Frostwolf"; fz: each one's zone, where they differ), for a character of faction fac: that side's quest and zone.

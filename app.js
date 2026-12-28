@@ -85,7 +85,7 @@
   /* ================= specs & characters ================= */
   const specLabel = (cls, spec) => (SPECS[`${cls}-${spec}`] || {}).spec || spec;
   const listName = c => (listOf(c) === 'pre' ? 'Pre-raid' : raidLists(c)[listOf(c)].name);
-  const cardListName = card => { const r = card.list && ((SPECS[`${card.cls}-${card.spec}`] || {}).raids || {})[card.list]; return r ? r.name : 'Pre-raid'; };
+  const cardListName = card => { const r = raidLists(card)[listOf(card)]; return r ? r.name : 'Pre-raid'; };
 
   // A copy from before dual spec lost the off spec that a newer copy has: put it back. True if it changed.
   function keepOffSpec(to, from) {
@@ -1220,7 +1220,9 @@
     const out = new Map(), sp = SPECS[specKey(c)];
     for (const e of raidPool(c, rec && rec.raids)) out.set(e.id, { id: e.id, from: 'raid' });
     // (a faction's quest, vendor, reputation or PvP reward: not a drop anyone can get, which a guide's name rule can tag)
-    const bound = i => i.fac && ['quest', 'vendor', 'rep', 'pvp'].includes(i.src && i.src.k);
+    // (an item listed twice, once per faction, is this character's too: BiS for the side that can't wear the guide's own pick)
+    const mine = new Set(prePool(c).map(i => i.id));
+    const bound = i => i.fac && !(i.fac !== factionOf(c) && mine.has(i.id)) && ['quest', 'vendor', 'rep', 'pvp'].includes(i.src && i.src.k);
     for (const i of sp ? sp.items : []) out.set(i.id, Object.assign(out.get(i.id) || { id: i.id, from: 'pre' }, { slot: i.slot }, bound(i) ? { fac: i.fac } : {}));
     return [...out.values()];
   }
